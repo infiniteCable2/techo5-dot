@@ -193,7 +193,8 @@ As built, differing from the original plan:
   conversation itself. The unit's Wi-Fi firmware is copied into the store (`firmware/`) on the
   first boot and shared by both slots, so Android's system partition is not mounted after that.
   Never call `EXT_CHIP_DETECT`, which panics this kernel.
-- **Default boot:** each boot, the initramfs asks for `boot-recovery` again in MISC and counts
+- **Default boot:** first thing each boot, the initramfs puts `boot-recovery` back in MISC if it is gone (a breadcrumb says
+  what it found), and counts
   tries in MISC block 14. boot.sh resets the count once echod has stayed up. After five unhealthy
   boots the unit boots no slot at all and stays in the rescue initramfs, on the network with SSH and
   the USB console; `techo5-retry` clears the count and `/sbin/to-android` boots Fire OS, but only
@@ -240,6 +241,11 @@ As built, differing from the original plan:
 - **Logs:** `techo5-logs` (init respawn) checks every ten minutes. It copies any log in
   `/data/techo5-linux` over 1 MB to `.1` and empties the original in place. Every writer appends,
   so this is safe, and each log stays at about 2 MB whatever the uptime.
+- **An owner's script at boot:** an executable `/data/techo5-linux/rc.local` is started once at the
+  end of `boot.sh`, in the background, after the daemon has been let start and the health check is
+  under way, as on TECHO5's images. Its output goes to `rc.local.log` beside it, the previous boot's
+  to `rc.local.log.1`, and `techo5-logs` keeps it to about 2 MB like the others. How to use it is in
+  TECHO5's [docs/setup.md](https://github.com/HuskerMinion/techo5/blob/main/docs/setup.md#running-something-of-your-own-at-boot).
 - **TWRP without a PC:** the installer keeps the unit's own TWRP backup and its Linux image in the
   store.
   - `to-twrp --yes` writes TWRP to recovery, checks it, and reboots into it.

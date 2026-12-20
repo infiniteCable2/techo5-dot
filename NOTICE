@@ -42,7 +42,38 @@ proffalken (@proffalken), https://github.com/proffalken
   tools/install-dot.py and TECHO5's docs/getting-started.md are based on.
 
 amonet, kaeru and the biscuit TWRP tree, https://github.com/R0rt1z2
-  The unlock and bootloader payload this project depends on (not redistributed).
+  The unlock and bootloader payload this project depends on (not redistributed). The Echo Dot 3rd
+  gen's and the Echo Input's kamakiri kits (kamakiri-donut, kamakiri-cupcake) likewise.
+
+echo-dot-assist, https://github.com/Gamer92000/echo-dot-assist
+  Copyright (c) 2026 Julian Imhof (Gamer92000), MIT License.
+  Findings on the Echo Dot 3rd gen's speaker path and on the Echo Input's (cupcake) firmware: its
+  microphones, LED, buttons, mute latch, line out and Wi-Fi driver, cited in docs/hardware-donut.md
+  and docs/hardware-cupcake.md, and on the Echo Dot 5th gen (cannoli), cited in
+  docs/hardware-cannoli.md. tools/linux/kcrc.py is its tools/kcrc.py (commit ae3a42d), unchanged
+  below a header naming where it comes from. echo-dot-assist's license applies to that file:
+
+  MIT License
+
+  Copyright (c) 2026 Julian Imhof
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
 
 lineageos-echo-show-camera, https://github.com/jxlarrea/lineageos-echo-show-camera
   Echo cancellation and microphone array measurements on the Echo Show family, cited in docs/.
@@ -76,6 +107,17 @@ Linux kernel, https://git.kernel.org (GPL-2.0)
   Boot images, which wrap that kernel with a unit's own ramdisk, are built per unit and not
   distributed.
 
+  LibreEcho-Linux, https://github.com/aslater3/LibreEcho-Linux (GPL-2.0)
+  Releases since 2026-10-25 also ship the Echo 2nd gen's opt-in Linux 6.1 kernel,
+  techo5-dot-kernel-61-radar.zImage-dtb, built from LibreEcho-Linux (Linux 6.1.178 with its MT8163 /
+  Echo 2nd gen support), by aslater3 and the LibreEcho contributors. It is GPL-2.0, and every
+  release that ships it carries its complete source beside it: techo5-dot-kernel-61-radar-source.tar.xz.
+    - Base: LibreEcho-Linux at commit 56a648f00166012bb1dce18ef9636adb5c8dcafc, unchanged.
+    - Configuration: its mt8163_arm32_defconfig merged with tools/linux/kernel-61-radar.fragment; the
+      device tree libreecho-radar-puffin.dtb is appended in a 64 KiB slot.
+    - The script that does all of it is tools/linux/build-kernel-61.sh (--source-tarball writes the
+      source archive).
+
   Releases from dot-v1.0.31 also ship Bluetooth kernel modules for the Echo Dot 3rd gen
   (bluetooth.ko, hci_vhci.ko and cmac.ko, Linux 4.4.22 for 64-bit ARM, in
   techo5-donut-rootfs-<version>.tar.gz under /usr/lib/techo5/modules). They are GPL-2.0, and each
@@ -93,14 +135,130 @@ Linux kernel, https://git.kernel.org (GPL-2.0)
   The Echo Dot 3rd gen's kernel itself is the unit's own, from its own boot partition, and is never
   distributed.
 
+  The Echo Dot 5th gen's (cannoli) root filesystem (build-dot-rootfs.py --board cannoli) carries
+  Bluetooth kernel modules for its stock kernel (bluetooth.ko, hci_vhci.ko, rfcomm.ko and what they
+  need of ecdh_generic.ko and ecc.ko, Linux 5.4.86 for 32-bit ARM, under /usr/lib/techo5/modules).
+  They are GPL-2.0, and a release that carries them carries their complete source:
+  techo5-cannoli-bt-modules-source.tar.xz (build-cannoli-bt-modules.sh --source-tarball).
+    - Base: Amazon's GPL source release for the Echo Dot (5th Generation),
+      Echo_Dot_5th_Gen_src-6.5.7.1-20251027, kernel/mediatek/5.4 inside platform.tar. That drop
+      carries only what Amazon's build compiled, so the files it lacks (the Bluetooth sources among
+      them) are taken unchanged from the same tree in Amazon's complete earlier release,
+      Echo_Dot_5th_Gen_src-6.5.5.5-20221208, never over a file of the newer drop; the tarball lists
+      them (techo5-filled-from-6.5.5.5.txt). Nothing else is changed.
+    - Configuration: the shipped kernel's own (IKCONFIG, read out of the stock boot image) with the
+      Bluetooth stack turned on as modules (tools/linux/cannoli-kernel.sh). A forced header
+      (techo5-gcc49-attributes.h) gives the compiler the attribute table of the GCC 4.9 the shipped
+      kernel was built with, so the modules' symbol CRCs match the kernel's; it changes no code.
+    - The scripts that do all of it are tools/linux/build-cannoli-bt-modules.sh and
+      tools/linux/cannoli-kernel.sh.
+  The Echo Dot 5th gen's kernel itself is the unit's own, from its own boot volume, and is never
+  distributed; nor is its slot-B boot image, which is built on the owner's computer from the unit's own
+  backup.
+
+cannoli_hwfixup, tools/linux/cannoli-hwfixup/cannoli_hwfixup.c (GPL-2.0)
+  TECHO5's kernel module for the Echo Dot 5th gen: it makes the ring's, the amplifier's and the
+  microphone converter's devices from their device tree nodes on a slot-B boot. GPL-2.0, as its SPDX
+  line and MODULE_LICENSE say, since it is built against and loaded into the Linux kernel. It is built
+  with tools/linux/build-cannoli-hwfixup.sh against the same tree and configuration as the Bluetooth
+  modules above, and goes only into the slot-B image each owner builds for their own unit; this
+  repository is its source.
+
+Echo Pop 1st gen (churro): kernel and boot images (GPL-2.0 and others)
+  Releases from dot-v1.0.110 ship two U-Boot boot images for the Echo Pop, boot-churro-techo5.fit
+  and boot-churro-flash.fit. Each holds TECHO5's Linux 6.18.56 kernel for the MT8519, its device tree
+  and a small initramfs. Every release that ships them carries the kernel's complete source beside
+  them: linux-6.18.56-techo5-mt8519-source.tar.xz.
+    - Base: Linux 6.18.56 from kernel.org, with the patch series in TECHO5's
+      tools/linux/mt8519/kernel/patches. Patches 0001 to 0024 are forward-ported from echo64 by
+      b0bs0n, https://github.com/b0bs0n/echo64 (GPL-2.0, a Linux 6.12 port); 0025 to 0027 are TECHO5's.
+      The device tree is echo64's, changed as its file notes.
+    - Configuration: tools/linux/mt8519/kernel/mt8519.config in TECHO5 (allnoconfig, the upstream and
+      TECHO5 hardening fragments and the board fragment); no modules are built.
+    - The script that does all of it is TECHO5's tools/linux/mt8519/kernel/build.sh. The source
+      archive holds the patched tree, the device tree and the final configuration.
+  The initramfs in both images carries:
+    - BusyBox: Alpine Linux's busybox-static package (armv7, busybox-static-1.37.0-r32 from Alpine
+      v3.24), unmodified, GPL-2.0. Its source is https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+      with Alpine's build files and patches,
+      https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox. (The images'
+      own SOURCES file points to TECHO5's repository for it; this entry is the exact source.)
+    - Dropbear 2026.95, wpa_supplicant 2.11, libnl 3 and musl, for SSH over Wi-Fi: their versions,
+      licenses and source links (with SHA-256) are in the images' SOURCES file and in TECHO5's
+      tools/linux/mt8519/kernel/initramfs/SOURCES.
+    - The MT7663 Wi-Fi and Bluetooth firmware from linux-firmware, as separate files under the
+      MediaTek license (LICENCE.mediatek).
+    - TECHO5's own scripts and t5-ubiattach (MIT).
+  The Echo Pop's root filesystem (techo5-churro-rootfs-<version>.tar.gz) is assembled from Alpine
+  3.24 aarch64 packages, unmodified, among them busybox-static-1.37.0-r32; see Alpine Linux below.
+
 wpa_supplicant, https://w1.fi/wpa_supplicant/
   Copyright (c) Jouni Malinen and contributors, BSD license. The Echo Dot 3rd gen's root filesystem
   carries Alpine's 2.11 rebuilt with tools/linux/wpa-patches/0100-donut-no-wmm-replay-counters.patch
   (tools/linux/build-wpa-supplicant.sh).
 
+Shairport Sync, nqptp and librespot
+  Both boards' root filesystems carry three programs built by TECHO5's tools/linux scripts, with their
+  license files in /usr/share/licenses and in tools/linux/licenses here:
+    - Shairport Sync 5.6.3, https://github.com/mikebrady/shairport-sync, the AirPlay 2 receiver, as
+      /usr/local/bin/techo5-shairport-sync. MIT, with parts under BSD and ISC licenses (its LICENSES
+      file). Copyright (c) 2014-2026 Mike Brady and the other authors it names. Changed by TECHO5's
+      tools/linux/shairport-sync-stdout-delay.patch (a delay() for its stdout output), MIT too,
+      tools/linux/shairport-sync-ssrc0-fallback.patch (iVolt1's, so Music Assistant's buffered stream plays)
+      and tools/linux/shairport-sync-ma-format.patch (upstream's own fix, development commit deb83848, for
+      Music Assistant's newer sender, which sends ALAC 44.1 kHz/16-bit as SSRC 0x12000000).
+      FFmpeg's ALAC and AAC decoders and swresample (LGPL-2.1-or-later, https://ffmpeg.org) are
+      linked in statically, with FFmpeg's license files in /usr/share/licenses/ffmpeg, and TECHO5's
+      tools/linux/build-shairport-sync.sh rebuilds or relinks it.
+    - nqptp 1.2.9, https://github.com/mikebrady/nqptp, the clock AirPlay 2 needs, as
+      /usr/local/bin/techo5-nqptp. GPL-2.0. Changed by TECHO5's tools/linux/nqptp-run-as-user.patch
+      (adds -u <user>), which is GPL-2.0 too.
+    - librespot 0.8.0, https://github.com/librespot-org/librespot, the Spotify Connect receiver, as
+      /usr/local/bin/techo5-librespot. MIT, Copyright (c) 2015 Paul Lietar. Changed by TECHO5's
+      tools/linux/librespot-volume-fifo.patch (adds --volume-fifo); its Rust dependencies, named by its
+      Cargo.lock, keep their own licenses (most MIT or Apache-2.0).
+  Their source archives, with the patches, licenses and build scripts, are attached to each release
+  from dot-v1.0.35 on (techo5-third-party-sources*.tar.gz).
+
+The Go programming language, https://go.dev (BSD 3-Clause)
+  The setup page's file reader (/usr/local/lib/techo5/vendorwake.wasm.gz, from TECHO5's
+  echod/cmd/vendorwake-wasm) is Go built for WebAssembly and carries Go's runtime and standard library;
+  it is loaded by Go's wasm_exec.js, shipped unmodified beside it (its own header: "Copyright 2018 The
+  Go Authors. All rights reserved. Use of this source code is governed by a BSD-style license that can
+  be found in the LICENSE file."). Go's LICENSE file:
+
+  Copyright 2009 The Go Authors.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are
+  met:
+
+     * Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+     * Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the following disclaimer
+  in the documentation and/or other materials provided with the
+  distribution.
+     * Neither the name of Google LLC nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 Alpine Linux, https://alpinelinux.org
-  The release root filesystem is assembled from Alpine 3.24 armv7 packages, unmodified except
-  bluealsa; each package keeps its own license, and its source is published by Alpine.
+  The release root filesystems are assembled from Alpine 3.24 packages (armv7; aarch64 for the
+  Echo Pop), unmodified except bluealsa; each package keeps its own license (several GPL, among them e2fsprogs and iptables), and
+  its source is published by Alpine.
 
 docs/dumps/*.config are kernel configurations generated from Amazon's GPL 3.18.19 kernel for
 biscuit and radar, as embedded in the published boot images.

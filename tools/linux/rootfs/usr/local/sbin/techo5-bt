@@ -2,7 +2,7 @@
 # techo5-bt: Bluetooth on the Echo Dot, started once by boot.sh in the background.
 #
 # The chip's Bluetooth side is the vendor driver's raw H4 node, /dev/stpbt. btbridge (TECHO5
-# cmd/btbridge) turns it into hci0 through the kernel's virtual HCI driver, and BlueZ runs on top:
+# echod/cmd/btbridge) turns it into hci0 through the kernel's virtual HCI driver, and BlueZ runs on top:
 # bluetoothd for pairing and connections, bluez-alsa for A2DP, which the daemon plays into. The
 # daemon's Home Assistant proxy listens on hci0 alongside them. All of it needs a kernel with
 # CONFIG_BT and CONFIG_BT_HCIVHCI (tools/linux/build-kernel.sh); on the stock kernel there is no
@@ -14,13 +14,24 @@ export PATH
 LOG=/data/techo5-linux
 STATE=/data/techo5-linux/bluetooth
 say() { echo "techo5-bt: $*" > /dev/kmsg; }
+# bm <seconds> <command...>: btmgmt under a timeout with a stdin that stays open while it runs (TECHO5's
+# t5_btmgmt, techo5-lib.sh). btmgmt quits as soon as its stdin ends, before the controller answers: started
+# from boot.sh in the background its stdin is /dev/null, and "info", "class" and the rest did nothing and
+# printed nothing (the Dots' ~90 s Bluetooth start; the Pop's 177 s). The sleep holds the pipe open.
+bm() { _bm_t=$1; shift; { sleep "$_bm_t" & } | timeout "$_bm_t" btmgmt "$@"; }
 
 # The daemon takes its Bluetooth services once, at start, so techo5-run waits for this to be done
 # with, however it ends.
 trap 'touch /run/techo5/bt-settled' EXIT
 
-[ -e /dev/vhci ] || { say "no /dev/vhci (kernel without Bluetooth); skipping"; exit 0; }
-[ -x /usr/local/bin/btbridge ] || { say "no btbridge in this slot"; exit 0; }
+# TECHO5_BT_NATIVE (the Echo Pop on TECHO5's 6.18 kernel): the controller is the kernel's own hci0
+# (btmtksdio), so there is no /dev/stpbt, no btbridge and no /dev/vhci.
+if [ -n "$TECHO5_BT_NATIVE" ]; then
+	[ -d /sys/class/bluetooth/hci0 ] || { say "no hci0; skipping"; exit 0; }
+else
+	[ -e /dev/vhci ] || { say "no /dev/vhci (kernel without Bluetooth); skipping"; exit 0; }
+	[ -x /usr/local/bin/btbridge ] || { say "no btbridge in this slot"; exit 0; }
+fi
 BLUETOOTHD=$(command -v bluetoothd || echo /usr/lib/bluetooth/bluetoothd)
 [ -x "$BLUETOOTHD" ] || { say "no bluetoothd in this slot"; exit 0; }
 
@@ -35,6 +46,13 @@ done
 # up with the firmware's default and every pairing is lost at the next boot.
 if [ ! -s $STATE/bdaddr ]; then
 	a=$(sed -n 's/^Address = \([0-9a-fA-F:]\{17\}\)$/\1/p' /data/misc/bluedroid/bt_config.conf 2>/dev/null | head -1)
+	# No bluedroid (the Echo Dot 5th gen's Fire OS has btmanagerd): the factory address from idme.
+	if [ -z "$a" ]; then
+		a=$(tr -d '\000 \n' < /proc/idme/bt_mac_addr 2>/dev/null | grep -E '^[0-9a-fA-F]{12}$')
+		# A mainline kernel has no /proc/idme: the same value from the device tree (the Echo Pop).
+		[ -n "$a" ] || a=$(tr -d '\000 \n' < /proc/device-tree/idme/bt_mac_addr/value 2>/dev/null | grep -E '^[0-9a-fA-F]{12}$')
+		[ "$a" = 000000000000 ] && a=
+	fi
 	if [ -z "$a" ]; then
 		# No Fire OS record: a locally administered address from the Wi-Fi one, stable across boots.
 		w=$(cat /sys/class/net/wlan0/address 2>/dev/null)
@@ -43,6 +61,27 @@ if [ ! -s $STATE/bdaddr ]; then
 	[ -n "$a" ] && echo "$a" | tr -d ':' | tr 'A-F' 'a-f' > $STATE/bdaddr
 fi
 bdaddr=$(cat $STATE/bdaddr 2>/dev/null)
+
+# bluetoothd's cache of the devices it has heard (<adapter>/cache) in RAM, as on TECHO5's Shows
+# (techo5-lib.sh, t5_bt_cache): it rewrites a device's file, fsynced and renamed, each time it learns
+# another name, and eMMC wears with what is written to it. The Dot's proxy listens through a raw HCI
+# socket and starts no BlueZ discovery, so here it is only what pairing a speaker or a phone connecting
+# writes, but it costs nothing to keep off userdata. bluetoothd learns it all again; pairings and the
+# adapter's settings stay on userdata. What the cache held there before is stale and would be hidden
+# under the tmpfs, so it is removed. The adapter's folder is named for its address, upper case, and is
+# 0700, as bluetoothd makes it. Only an address as it is kept: twelve lower case hex digits.
+x=[0-9a-f][0-9a-f]
+case $bdaddr in
+$x$x$x$x$x$x)
+	adapter=/var/lib/bluetooth/$(echo "$bdaddr" | sed 's/../&:/g; s/:$//' | tr 'a-f' 'A-F')
+	cache="$adapter/cache"
+	if ! grep -q " $cache " /proc/mounts; then
+		[ -d "$adapter" ] || mkdir -p -m 0700 "$adapter"
+		mkdir -p "$cache" && rm -rf "$cache"/*
+		mount -t tmpfs -o size=4m,mode=0700 tmpfs "$cache" || say "the device cache stays on userdata"
+	fi
+	;;
+esac
 
 # again: a bridge that restarted brings up a new hci0 with bluetoothd's saved settings. The class goes
 # back to bluetoothd's default, so it is set again, and tried until it takes. And it is made
@@ -58,24 +97,76 @@ again() {
 	n=0
 	while [ $n -lt 12 ]; do
 		[ "$(cat /run/techo5-bt-again 2>/dev/null)" = "$g" ] || return 0
-		timeout 5 btmgmt class 4 20 2>/dev/null | grep -q succeeded && break
+		bm 5 class 4 20 2>/dev/null | grep -q succeeded && break
 		sleep 5
 		n=$((n + 1))
 	done
-	timeout 5 btmgmt discov off > /dev/null 2>&1
+	bm 5 discov off > /dev/null 2>&1
 	sleep 5
 	[ "$(cat /run/techo5-bt-again 2>/dev/null)" = "$g" ] || return 0
-	timeout 5 btmgmt class 4 20 > /dev/null 2>&1
-	timeout 5 btmgmt discov off > /dev/null 2>&1
+	bm 5 class 4 20 > /dev/null 2>&1
+	bm 5 discov off > /dev/null 2>&1
 }
 
+# -legacy-advertising: on the Echo Dot 5th gen's 5.4 kernel an extended advertisement stops after 2 s
+# and is never enabled again (Improv went out twice); legacy advertising runs until turned off. Only
+# that board's boot.sh asks for it (TECHO5_BT_LEGACY_ADV), and only a btbridge that knows the flag gets
+# it: an older one would exit on it, and Bluetooth would not come up.
+LEGACY_ADV=
+if [ -n "$TECHO5_BT_LEGACY_ADV" ]; then
+	if btbridge -h 2>&1 | grep -q -- '-legacy-advertising'; then
+		LEGACY_ADV=-legacy-advertising
+	else
+		say "btbridge without -legacy-advertising; advertising as the kernel does"
+	fi
+fi
+
+if [ -n "$TECHO5_BT_NATIVE" ]; then
+	# The kernel's own hci0 (btmtksdio, the Echo Pop): TECHO5's t5_bt_native (techo5-lib.sh, the Show 8 2nd
+	# gen's MT7663 on 6.18), before bluetoothd starts, since the kernel takes a new address only while the
+	# controller is off and bluetoothd keeps the address it read first. The driver's first setup can still be
+	# running when hci0 appears, and mgmt opened during it left hci0 out of mgmt's index list for good: so
+	# nothing talks mgmt for 3 s, and if mgmt still does not list hci0 the SDIO function is bound again once.
+	sleep 3
+	bt_listed() { n=0; while [ $n -lt 10 ]; do bm 3 info 2>/dev/null | grep -q '^hci0:' && return 0; sleep 1; n=$((n + 1)); done; return 1; }
+	if ! bt_listed; then
+		f=$(basename "$(readlink -f /sys/class/bluetooth/hci0/device 2>/dev/null)")
+		d=$(readlink -f "/sys/bus/sdio/devices/$f/driver" 2>/dev/null)
+		if [ -n "$f" ] && [ -d "$d" ]; then
+			say "hci0 not listed by mgmt; binding $f again"
+			echo "$f" > "$d/unbind"; sleep 2; echo "$f" > "$d/bind"
+			n=0; while [ $n -lt 20 ] && [ ! -d /sys/class/bluetooth/hci0 ]; do sleep 1; n=$((n + 1)); done
+			sleep 3
+			bt_listed || say "hci0 still not listed by mgmt"
+		fi
+	fi
+	# The kernel powers hci0 up once to set it up and off again two seconds later; until then the index is
+	# busy or powered and the address is refused. Tried for up to 15 s; the address is programmed at the
+	# next power-on, so each try ends with one.
+	case $bdaddr in
+	$x$x$x$x$x$x)
+		a=$(echo "$bdaddr" | sed 's/../&:/g; s/:$//' | tr a-f A-F)
+		n=0
+		while [ $n -lt 15 ]; do
+			cur=$(bm 3 -i hci0 info 2>/dev/null | awk '$1 == "addr" { print $2; exit }')
+			[ "$cur" = "$a" ] && break
+			bm 3 -i hci0 power off > /dev/null 2>&1
+			bm 5 -i hci0 public-addr "$a" > /dev/null 2>&1
+			bm 5 -i hci0 power on > /dev/null 2>&1
+			sleep 1
+			n=$((n + 1))
+		done
+		[ "$cur" = "$a" ] && say "hci0 has the unit's address" || say "hci0 did not take the unit's address; keeping the controller's own"
+		;;
+	esac
+else
 # The bridge, restarted if it exits (a chip reset ends it).
 ( while true; do
 	# -max-feature-page 1: this controller claims a second extended features page and refuses to read
-	# it, which the 3.18 kernel takes as a failed init (cmd/btbridge/h4.go).
+	# it, which the 3.18 kernel takes as a failed init (echod/cmd/internal/btbridge/h4.go).
 	# -accept-as-peripheral: asked for a role switch when it accepts a phone's connection, it leaves
 	# the link unable to authenticate, and no phone could connect to play to the Dot.
-	btbridge -bdaddr "$bdaddr" -max-feature-page 1 -accept-as-peripheral >> $LOG/btbridge.log 2>&1
+	btbridge -bdaddr "$bdaddr" -max-feature-page 1 -accept-as-peripheral $LEGACY_ADV >> $LOG/btbridge.log 2>&1
 	sleep 2
 	# A new hci0 comes up with bluetoothd's saved settings: put it right (again, above).
 	again &
@@ -83,6 +174,7 @@ done ) &
 n=0
 while [ $n -lt 15 ] && [ ! -d /sys/class/bluetooth/hci0 ]; do sleep 1; n=$((n + 1)); done
 [ -d /sys/class/bluetooth/hci0 ] || { say "bridge up but no hci0"; exit 1; }
+fi
 
 # dbus's system bus: the package's install script would have made its user.
 grep -q '^messagebus:' /etc/group || echo 'messagebus:x:101:messagebus' >> /etc/group
@@ -110,23 +202,69 @@ if ! pidof dbus-daemon > /dev/null; then
 fi
 # Only what audio needs: no HID or HID over GATT (a paired device could otherwise present itself as a
 # keyboard), no PAN networking, no SIM access.
-"$BLUETOOTHD" -n --noplugin=input,hog,network,sap >> $LOG/bluetoothd.log 2>&1 &
+# -E: the daemon's Bluetooth proxy lends Home Assistant connections through bluetoothd, to devices it
+# heard on its own raw HCI socket and bluetoothd never did, and Adapter1.ConnectDevice, which makes such
+# a device and connects it, is experimental. Only that board's boot.sh asks for it (TECHO5_BT_CONNECT,
+# the Echo Dot 5th gen); on the others the proxy makes no connections.
+EXPERIMENTAL=
+[ -n "$TECHO5_BT_CONNECT" ] && EXPERIMENTAL=-E
+# The Pop's MT7663 (as TECHO5's BT_SC=off on the Show 8 2nd gen, the same chip): no Secure Connections, so
+# a phone pairs with a P-192 key. This MediaTek controller makes a P-256 key but encrypts with E0, and the
+# kernel then drops the phone ("Missing AES-CCM usage"). The kernel starts with them off; bluetoothd turns
+# them on as it takes the adapter unless its config says off, so here it does. Turned off again later while
+# hci0 is powered, the kernel would only clear its flag and tell the controller nothing
+# (hci_write_sc_support_sync), so hci0 is off when bluetoothd starts and the check below works with it off.
+CONF=
+if [ -n "$TECHO5_BT_NATIVE" ]; then
+	sed 's/^#SecureConnections = on$/SecureConnections = off/' /etc/bluetooth/main.conf > /run/techo5-bt-main.conf
+	if grep -q '^SecureConnections = off$' /run/techo5-bt-main.conf; then
+		CONF="-f /run/techo5-bt-main.conf"
+	else
+		say "main.conf has no SecureConnections line to set; turned off after start instead"
+	fi
+	bm 5 power off > /dev/null 2>&1
+fi
+"$BLUETOOTHD" -n $CONF $EXPERIMENTAL --noplugin=input,hog,network,sap >> $LOG/bluetoothd.log 2>&1 &
+if [ -n "$TECHO5_BT_NATIVE" ]; then
+	n=0
+	while [ $n -lt 15 ] && ! dbus-send --system --print-reply --dest=org.bluez /org/bluez/hci0 org.freedesktop.DBus.Properties.Get string:org.bluez.Adapter1 string:Powered > /dev/null 2>&1; do
+		sleep 1
+		n=$((n + 1))
+	done
+	say "bluetoothd started (hci0 registered after ${n} s)"
+fi
 
 # Seen on the Show: after the first power-on the controller answers commands but reports nothing it
 # hears until it has been powered off and on once.
 n=0
-while [ $n -lt 10 ] && ! timeout 3 btmgmt info 2>/dev/null | grep -q "current settings:.*powered"; do
-	timeout 3 btmgmt power on > /dev/null 2>&1
+# 10 s for power on: a native btmtksdio (the Pop) loads its firmware over SDIO at the first one.
+while [ $n -lt 10 ] && ! bm 3 info 2>/dev/null | grep -q "current settings:.*powered"; do
+	bm 10 power on > /dev/null 2>&1
 	sleep 1
 	n=$((n + 1))
 done
-timeout 5 btmgmt power off > /dev/null 2>&1
+bm 5 power off > /dev/null 2>&1
 sleep 1
-timeout 5 btmgmt power on > /dev/null 2>&1
+bm 5 power on > /dev/null 2>&1
+# Secure connections checked (bluetoothd set them off above, with hci0 off), and turned off once more,
+# with hci0 off, if they are on.
+if [ -n "$TECHO5_BT_NATIVE" ]; then
+	sleep 2
+	if bm 3 info 2>/dev/null | grep -q "current settings:.*secure-conn"; then
+		bm 5 power off > /dev/null 2>&1
+		bm 5 sc off > /dev/null 2>&1
+		sleep 1
+		bm 5 power on > /dev/null 2>&1
+		sleep 1
+	fi
+	bm 3 info 2>/dev/null | grep -q "current settings:.*secure-conn" && say "secure connections still on" ||
+		say "secure connections off"
+fi
 # A loudspeaker (major 4, audio/video; minor 5, loudspeaker) to a phone looking for one to play to,
 # rather than a miscellaneous device. btmgmt takes the minor as the class byte, shifted left two
 # bits: 5 is 20.
-timeout 5 btmgmt class 4 20 > /dev/null 2>&1
+bm 5 class 4 20 > /dev/null 2>&1
+[ -n "$TECHO5_BT_NATIVE" ] && say "hci0 powered (power-on tries: $n)"
 
 # bluez-alsa registers its A2DP endpoints with bluetoothd, so it comes after it, and it is kept
 # running: started too early in the first boots it left without a word.
@@ -156,4 +294,4 @@ while [ $n -lt 15 ] && ! dbus-send --system --print-reply --dest=org.freedesktop
 	sleep 1
 	n=$((n + 1))
 done
-say "hci0 $(cat /sys/class/bluetooth/hci0/address 2>/dev/null) up; bluetoothd and bluealsa started"
+say "hci0 $(bm 3 -i hci0 info 2>/dev/null | awk '$1 == "addr" { print $2; exit }') up; bluetoothd and bluealsa started"

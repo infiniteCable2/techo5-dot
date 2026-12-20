@@ -39,9 +39,15 @@ exec > /dev/kmsg 2>&1
 $BB mount -t proc proc /proc
 $BB mount -t sysfs sysfs /sys
 $BB mount -t tmpfs -o mode=0755 tmpfs /dev
+# /dev/null first, by hand: everything after this sends errors to it, and a redirect into a /dev/null
+# that isn't there yet makes a plain file, which mdev then leaves alone.
+$BB mknod -m 666 /dev/null c 1 3
 $BB mkdir -p /dev/pts /run /tmp /data
 $BB mount -t devpts devpts /dev/pts
-$BB mount -t tmpfs tmpfs /run
+# 0755, not the 1777 a tmpfs gets without a mode: root's scripts and the daemon use fixed names in
+# /run (the DHCP script, pid files), and the root filesystem runs users other than root (TECHO5's
+# feature/addons).
+$BB mount -t tmpfs -o mode=0755 tmpfs /run
 $BB mount -t tmpfs tmpfs /tmp
 
 # mdev builds /dev from sysfs, which is what replaces devtmpfs here. The partitions come first and by
@@ -62,6 +68,43 @@ crumb() {
 	printf 'TECHO5-DOT %02d %s\n' "$CRUMB" "$*" | $BB dd of=$MISC bs=512 seek=$((16 + CRUMB)) count=1 conv=notrunc,sync 2>/dev/null
 }
 
+# --- The bootloader message that brings the next boot here (see "Linux is the boot" below), first
+# thing: a power cut in the moments before it is written back would leave it empty, and the next
+# power-on would boot Fire OS (#37). Written only when it isn't there already, so a power cut can't
+# catch a write to it on an ordinary boot; the breadcrumb says which it was.
+#
+# Which message: the unlock's loader (kaeru, run from expdb) clears every message at boot but
+# boot-fastboot, which it starts this partition for too and keeps (kaeru since 2026-09). So with
+# boot-fastboot a boot cut short before this point, by a power cut, a crash or a reset, still comes back
+# here (#37, #57, #69); Volume-Down at power-on still gives fastboot, and to-android (an empty message)
+# still gives Fire OS. Not every kaeru does: one that predates it reads boot-fastboot as no message and
+# boots Fire OS, and some builds out there stop in fastboot for it on every boot (#101), though their
+# expdb carries the string boot-fastboot too. So the string says nothing; the build does. It is written
+# only where the running kaeru in expdb (p7) is a build seen keeping it (KAERU_KEEPS, matched on its
+# version string), and boot-recovery everywhere else, an unknown build included, even one that
+# booted here with boot-fastboot still in place: a loader may leave the message alone on one way in
+# and still stop in fastboot for it on the next power-on. The Echo Dot 2nd gen and the
+# Echo 2nd gen (radar) run the same kaeru (2.0.0-g7673aa2-dirty), and both were tried.
+#
+# To add a build: put boot-fastboot in misc by hand on a unit running it, reboot with no USB host
+# attached, and pull the power once; both must come back here with "message at boot: boot-fastboot".
+# The loader's strings end in NUL, and busybox grep stops reading a line at one, so each is made a line.
+EXPDB=/dev/mmcblk0p7
+KAERU_KEEPS="2.0.0-g7673aa2"
+msg=$($BB dd if=$MISC bs=32 count=1 2>/dev/null | $BB tr -cd 'a-z-')
+WANT=boot-recovery
+for k in $KAERU_KEEPS; do
+	if $BB head -c 2097152 $EXPDB 2>/dev/null | $BB tr '\000' '\n' | $BB grep -qF "$k"; then
+		WANT=boot-fastboot
+		break
+	fi
+done
+if [ "$msg" != "$WANT" ]; then
+	printf '%s' "$WANT" | $BB dd of=$MISC bs=32 count=1 conv=notrunc,sync 2>/dev/null
+	$BB sync
+fi
+
+crumb "bootloader message at boot: ${msg:-empty}"
 crumb "init started: $($BB uname -r) $($BB uname -m), $($BB grep MemTotal /proc/meminfo)"
 crumb "cmdline: $($BB head -c 200 /proc/cmdline)"
 crumb "dev populated: $($BB ls /dev | $BB wc -l) nodes"
@@ -88,7 +131,7 @@ chmod 755 /sbin/to-android
 
 # --- Linux is the boot, not an excursion.
 #
-# The bootloader boots this partition when its message says boot-recovery, and a normal power-on
+# The bootloader boots this partition when its message says boot-recovery or boot-fastboot (above), and a normal power-on
 # otherwise boots Android. So every boot through here asks for the next one to come here too, which
 # makes a power cut land back in Linux rather than Fire OS.
 #
@@ -128,7 +171,6 @@ echo "boot count cleared; rebooting to try the slots again"
 EOF
 chmod 755 /sbin/techo5-retry
 printf 'TECHO5-TRIES %d\n' $tries | $BB dd of=$MISC bs=512 seek=$TRIES_BLOCK count=1 conv=notrunc,sync 2>/dev/null
-printf 'boot-recovery' | $BB dd of=$MISC bs=32 count=1 conv=notrunc,sync 2>/dev/null
 $BB sync
 crumb "boot try $tries of $TRIES_MAX; the next boot is Linux too"
 
@@ -192,7 +234,10 @@ boot_slot() {
 crumb "rescue mode: no slot to boot"
 
 # --- Userdata, for a log that outlives this boot.
-if $BB mount -t ext4 -o noatime $DATA /data 2>/dev/null; then
+# commit=60 to spare the eMMC, as the slot mounts it (rootfs/etc/techo5/boot.sh), and the old options
+# if it is refused.
+if $BB mount -t ext4 -o noatime,commit=60 $DATA /data 2>/dev/null ||
+	$BB mount -t ext4 -o noatime $DATA /data 2>/dev/null; then
 	$BB mkdir -p /data/techo5-linux
 	LOGDIR=/data/techo5-linux
 	crumb "userdata mounted"

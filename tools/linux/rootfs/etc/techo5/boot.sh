@@ -22,13 +22,33 @@ exec > /dev/kmsg 2>&1
 # read-only and no filesystem error recorded (errors_count 0); what did that is still open, so this
 # says what it must be rather than trusting it.
 $BB mount -o remount,rw / 2>/dev/null
+$BB chmod 755 / 2>/dev/null
 
 $BB mount -t proc proc /proc 2>/dev/null
 # Another user's processes, and their command lines, are root's to see: the services that drop root
 # (avahi, the AirPlay and Spotify Connect receivers) see only their own. As on TECHO5's images.
 $BB mount -o remount,hidepid=2 /proc 2>/dev/null
+# Users other than root run here (avahi, the receivers, and add-ons, each as a user of its own:
+# TECHO5's feature/addons), and root writes files of fixed names. The kernel's protections, where it has
+# them: links in a folder anyone can write to are followed only when their owner is the follower or the
+# folder's, and files and FIFOs there that root does not own are not opened to create. And the kernel
+# log, where a driver can print an address or a name, is root's.
+for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_regular:2; do
+	f=/proc/sys/fs/${k%%:*}
+	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
+done
+[ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
 $BB mount -t sysfs sysfs /sys 2>/dev/null
 $BB mount -t tmpfs -o mode=0755 tmpfs /dev 2>/dev/null
+# /dev/null has to be the device, first thing on the fresh /dev: everything from here on writes to
+# /dev/null, and a redirect into one that isn't there yet makes a plain
+# file, root's only, which mdev then leaves alone. A program running as another user (the receivers,
+# the DNS helper, an add-on) could then not send its output to /dev/null at all, and whatever read it
+# got what others had written.
+if [ ! -c /dev/null ]; then
+	$BB rm -f /dev/null
+	$BB mknod -m 666 /dev/null c 1 3
+fi
 $BB mkdir -p /dev/pts /dev/shm /tmp /data /android /store
 $BB mount -t devpts devpts /dev/pts 2>/dev/null
 # POSIX shared memory, where nqptp keeps the clock AirPlay 2's receiver reads (feature/streaming).
@@ -36,16 +56,26 @@ $BB mount -t tmpfs -o mode=1777,size=1m tmpfs /dev/shm 2>/dev/null
 # The initramfs wrote which slot this is into /run before switching; a tmpfs over /run would hide it,
 # so it is read first and put back after.
 SLOT=$($BB cat /run/techo5/slot 2>/dev/null)
-$BB mount -t tmpfs tmpfs /run 2>/dev/null
-$BB mount -t tmpfs tmpfs /tmp 2>/dev/null
+# 0755, not the 1777 a tmpfs gets without a mode: root's scripts and the daemon use fixed names in
+# /run (the DHCP script, pid files), and the root filesystem runs users other than root (TECHO5's
+# feature/addons).
+$BB mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null
+$BB chown 0:0 /run && $BB chmod 755 /run
+# /tmp and /var/tmp are memory anyone can write to: bounded, so a user other than root (an add-on) that
+# fills them cannot take the memory the daemon needs on a board with about 445 MB free. Nothing of
+# TECHO5's own keeps anything there.
+$BB mount -t tmpfs -o size=32m,mode=1777 tmpfs /tmp 2>/dev/null
 # Logs that matter go to userdata (/data/techo5-linux); what services write to /var/log and /var/tmp
 # lives in RAM rather than wearing the slot's flash.
 $BB mount -t tmpfs -o mode=0755 tmpfs /var/log 2>/dev/null
-$BB mount -t tmpfs tmpfs /var/tmp 2>/dev/null
+$BB mount -t tmpfs -o size=16m,mode=1777 tmpfs /var/tmp 2>/dev/null
 [ -s /etc/hostname ] && $BB hostname -F /etc/hostname
 # After /run is mounted, not before: a directory made first is hidden by the tmpfs, and then the
 # marker the daemon waits for can never be written. The first slot boot waited on it for ever.
 $BB mkdir -p /run/techo5
+# Root's scratch folder: ntpd's output goes here rather than to a fixed name in /tmp, where a link another
+# user left would be written through as root.
+$BB chmod 700 /run/techo5
 [ -n "$SLOT" ] && echo "$SLOT" > /run/techo5/slot
 
 # Every command by name, not only through $BB. The unpacked slot can arrive without Alpine's /bin
@@ -80,16 +110,60 @@ say "board $BOARD"
 # slot. The slot is a directory on the same filesystem, so this is a second mount of one filesystem:
 # updates unpack into the other slot through it, and the slot state lives there.
 $BB mount -t ext4 -o noatime $STORE /store 2>/dev/null
+# The installer makes the store from TWRP, where all of it came out writable by every user (#75).
+# /store is Fire OS's cache partition, so it loses group and world write while $S is root's alone.
+lock_store() {
+	local p
+	for p in $S/slots/*.state; do
+		[ -L "$p" ] && $BB rm -f "$p"
+	done
+	[ ! -L /store ] && $BB chmod go-w /store 2>/dev/null
+	[ ! -L $S ] && $BB chmod 700 $S 2>/dev/null
+	for p in /store $S $S/slots $S/slots/a $S/slots/b $S/firmware $S/firmware/* \
+		$S/audio-algorithms $S/audio-algorithms/* $S/audio_device.xml* $S/VolumeCurves.xml* \
+		$S/vendor-wake $S/vendor-wake/* \
+		$S/linux.img $S/linux-prev.img $S/twrp.img $S/back-to-linux.sh \
+		$S/.techo5-store $S/active $S/slots/*.state; do
+		[ -e "$p" ] && [ ! -L "$p" ] && $BB chmod go-w "$p" 2>/dev/null
+	done
+}
+lock_store
 say "store $([ -e $S/.techo5-store ] && echo mounted || echo unavailable)"
 
-$BB mount -t ext4 -o noatime $DATA /data 2>/dev/null && $BB mkdir -p /data/techo5-linux
+# commit=60: ext4 commits its journal every 60 s rather than every 5 s. eMMC wears with what is written
+# to it, and each commit writes journal blocks however little changed (TECHO5's techo5-lib.sh,
+# t5_data_commit, measured on a Show 8). What syncs itself is unaffected: the daemon's state and alive
+# marker fsync as they are written, and its log is flushed after every warning or error. A power cut can
+# lose up to 60 s of writes nothing synced, such as routine log lines. No lazytime: the Dot 2's 3.18
+# kernel does not know it. A userdata already mounted without it is remounted with it, and a mount
+# that refuses it is made again with the options it had before.
+[ -r /lib/techo5-fsck.sh ] && . /lib/techo5-fsck.sh && t5_fsck_dev "$DATA"
+{ $BB mount -t ext4 -o noatime,commit=60 $DATA /data 2>/dev/null ||
+	$BB mount -t ext4 -o noatime $DATA /data 2>/dev/null; } && $BB mkdir -p /data/techo5-linux
+[ -L /data/techo5-linux/fsck-next-boot ] && $BB rm -f /data/techo5-linux/fsck-next-boot
+if [ -f /data/techo5-linux/fsck-next-boot ] && command -v e2fsck >/dev/null 2>&1; then
+	$BB sync
+	if $BB umount /data 2>/dev/null; then
+		t5_fsck_dev "$DATA" force
+		{ $BB mount -t ext4 -o noatime,commit=60 $DATA /data 2>/dev/null ||
+			$BB mount -t ext4 -o noatime $DATA /data 2>/dev/null; } &&
+			$BB mkdir -p /data/techo5-linux && $BB rm -f /data/techo5-linux/fsck-next-boot 2>/dev/null
+	fi
+fi
+[ -d /data/techo5-linux ] && command -v t5_fsck_flush_log >/dev/null 2>&1 && t5_fsck_flush_log /data/techo5-linux
+$BB grep -q ' /data ext4 .*commit=60' /proc/mounts || $BB mount -o remount,noatime,commit=60 /data 2>/dev/null
 say "userdata $([ -d /data/techo5-linux ] && echo mounted || echo unavailable)"
 # The daemon's state (the Home Assistant key and token, SSH keys) and the logs are root's alone.
 # EchoLocal's install left the state directory writable by everyone.
-$BB chmod 700 /data/techo5-linux 2>/dev/null
+[ ! -L /data/techo5-linux ] && $BB chmod 700 /data/techo5-linux 2>/dev/null
+# And the logs in it are root's alone too, whatever made them before; links left there go.
+for p in /data/techo5-linux/*.log*; do
+	[ -L "$p" ] && $BB rm -f "$p"
+	[ -e "$p" ] && [ ! -L "$p" ] && $BB chmod 600 "$p" 2>/dev/null
+done
 # The installer makes it; made here too, so a unit without one still finds the zone files below.
 [ -d /data/techo5-linux ] && $BB mkdir -p /data/misc/echolocal
-[ -d /data/misc/echolocal ] && $BB chmod 700 /data/misc/echolocal
+[ -d /data/misc/echolocal ] && [ ! -L /data/misc/echolocal ] && $BB chmod 700 /data/misc/echolocal
 # The clock's zone is the unit's, not the image's: /etc/localtime and /etc/timezone link (mkrootfs.py)
 # to the files echod writes there from Home Assistant or the setup page (feature/timezone). A unit
 # that has none yet starts on UTC.
@@ -100,6 +174,32 @@ if [ -d /data/misc/echolocal ] && { [ ! -e /data/misc/echolocal/timezone ] || [ 
 	$BB rm -f /data/misc/echolocal/timezone /data/misc/echolocal/timezone-set-here
 	echo UTC > /data/misc/echolocal/timezone
 fi
+# Why this boot happened, for Last boot reason (echod's diagnostics), as on TECHO5's images: a restart
+# on purpose leaves its reason in restart-reason (shutdown.sh for any reboot through init, the daemon
+# for its own, and the trial's reboot below); a kernel that panicked leaves a dmesg record in pstore;
+# anything else is what the bootloader says. MediaTek's bootloader calls a restart on purpose a
+# watchdog reset (it goes through the watchdog), which is why the mark is read first.
+t5_boot_reason() {
+	r=$($BB cat /data/techo5-linux/restart-reason 2>/dev/null)
+	$BB rm -f /data/techo5-linux/restart-reason
+	case "$r" in update | restart | recovery)
+		echo "$r"
+		return
+		;;
+	esac
+	if $BB ls /sys/fs/pstore/dmesg-* >/dev/null 2>&1; then
+		echo panic
+		return
+	fi
+	case " $($BB cat /proc/cmdline) " in
+	*" androidboot.bootreason=kernel_panic "* | *" boot_reason=8 "*) echo panic ;;
+	*" androidboot.bootreason=wdt"* | *" boot_reason=3 "* | *" boot_reason=4 "* | *" boot_reason=9 "* | *" boot_reason=10 "*) echo watchdog ;;
+	*" androidboot.bootreason=power_key "* | *" androidboot.bootreason=usb "* | *" boot_reason=0 "* | *" boot_reason=1 "*) echo power ;;
+	*) echo unknown ;;
+	esac
+}
+$BB mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+t5_boot_reason > /run/techo5/boot-reason
 # The kernel keeps its last words in RAM across a restart (pstore), where it has it. Mounting it
 # makes them readable, and a copy on userdata outlives the next boot; a power cut clears the RAM, so
 # this only catches a device that restarted itself.
@@ -111,14 +211,38 @@ if [ -d /data/techo5-linux ] && { $BB mount -t pstore pstore /sys/fs/pstore 2>/d
 			say "kernel crash record kept: ${f##*/}" && $BB rm -f "$f"
 	done
 fi
+# The 3.18 kernels have no pstore: their last words are MediaTek's RAM console, /proc/last_kmsg,
+# which outlives a warm reset. A copy is kept when the unit restarted itself (a watchdog reset or a
+# panic, by the reason above), so a hang that ended in a watchdog reset leaves what the kernel said
+# before it (#57). Only the newest five are kept, as a unit in a reset loop would otherwise fill
+# userdata with them.
+case "$($BB cat /run/techo5/boot-reason 2>/dev/null)" in watchdog | panic)
+	# A proc file reports a size of 0 however much it holds, so it is read whole and the copy is kept
+	# only if something came out of it.
+	if [ -d /data/techo5-linux ] && [ -r /proc/last_kmsg ]; then
+		$BB mkdir -p /data/techo5-linux/crash
+		f="/data/techo5-linux/crash/$($BB date +%Y%m%d-%H%M%S)-$$-last_kmsg"
+		if $BB cat /proc/last_kmsg > "$f" 2>/dev/null && [ -s "$f" ]; then
+			say "the previous boot's kernel log kept (last_kmsg)"
+		else
+			$BB rm -f "$f"
+		fi
+		$BB ls -1t /data/techo5-linux/crash/*-last_kmsg 2>/dev/null | $BB tail -n +6 | while read -r old; do
+			$BB rm -f "$old"
+		done
+	fi
+	;;
+esac
 # The wake word models the image carries, any this unit does not have yet: the installer copied
 # a set once, and a model added to the image since reaches the unit at its next update, so every
-# unit offers the same words. Nothing on the unit is replaced or removed.
+# unit offers the same words. Nothing on the unit is replaced or removed, and a word the owner
+# removed or replaced on the setup page (<id>.removed) stays gone.
 if [ -d /usr/share/techo5/models ] && [ -d /data/misc/echolocal ]; then
 	$BB mkdir -p /data/misc/echolocal/models
 	n=0
 	for f in /usr/share/techo5/models/*; do
 		[ -e "/data/misc/echolocal/models/${f##*/}" ] && continue
+		wbase=${f##*/}; [ -e "/data/misc/echolocal/models/${wbase%.*}.removed" ] && continue
 		$BB cp "$f" /data/misc/echolocal/models/ && n=$((n + 1))
 	done
 	[ $n -gt 0 ] && say "wake word models: $n files added from the image"
@@ -173,28 +297,59 @@ adopt_audio() {
 	$BB sync
 }
 
-# --- The codec paths Fire OS sets for each output, /system/etc/audio_device.xml. The Echo 2nd gen's
-# speaker EQ (the biquad coefficients of its ext_speaker_output path) is in it, and without them its
-# speaker is silent; echod reads them from the store. Amazon's too, so adopted the same way, once. It is
-# checked by its own presence, not MBCL.cfg's: a unit that adopted the coefficients above before this
-# existed has those and not this. A biscuit takes its copy as well; nothing there needs it.
-adopt_audio_device() {
+# --- Files from the system partition's /system/etc that echod reads from the store. Not ours to ship,
+# so adopted the same way, once each, each checked by its own presence: a unit that adopted the
+# coefficients above before a file was added here has those and not it. A biscuit takes its copies as
+# well; nothing there needs them.
+#   audio_device.xml   the codec paths for each output. The Echo 2nd gen's speaker EQ (the biquad
+#                      coefficients of its ext_speaker_output path) is in it; without them its speaker
+#                      is silent.
+#   VolumeCurves.xml   the level each volume step plays at, per output and stream. The Echo 2nd gen's
+#                      speaker follows it (echod speaker/vendor_volume.go).
+adopt_system_etc() {
 	[ -d $S ] || return 0
-	{ [ -e $S/audio_device.xml ] || [ -e $S/audio_device.xml.missing ]; } && return 0
+	{ [ -e $S/$1 ] || [ -e $S/$1.missing ]; } && return 0
 	if $BB mount -t ext4 -o ro,noatime $SYSTEM /android 2>/dev/null; then
-		if $BB cp /android/system/etc/audio_device.xml $S/audio_device.xml.new 2>/dev/null; then
-			$BB mv $S/audio_device.xml.new $S/audio_device.xml
-			say "audio_device.xml adopted from the system partition"
+		if $BB cp /android/system/etc/$1 $S/$1.new 2>/dev/null; then
+			$BB mv $S/$1.new $S/$1
+			say "$1 adopted from the system partition"
 		else
 			# Not looked for again on every boot: the system partition is not mounted for nothing.
-			$BB rm -f $S/audio_device.xml.new
-			: > $S/audio_device.xml.missing
-			say "no audio_device.xml on the system partition"
+			$BB rm -f $S/$1.new
+			: > $S/$1.missing
+			say "no $1 on the system partition"
 		fi
 		$BB umount /android
 		$BB sync
 	else
-		say "no system partition to adopt audio_device.xml from"
+		say "no system partition to adopt $1 from"
+	fi
+}
+
+adopt_vendor_wake() {
+	local loc= out= rc=0
+	[ -d $S ] && [ -e $S/vendor-wake.on ] || return 0
+	[ -x /usr/local/bin/echod ] || { say "vendor-wake: /usr/local/bin/echod missing"; return 0; }
+	if $BB mount -t ext4 -o ro,noatime $SYSTEM /android 2>/dev/null; then
+		if [ ! -e /android/system/lib/libpryon.so ]; then
+			say "vendor-wake: no lib/libpryon.so on the system partition"
+		else
+			if [ -r $S/vendor-wake/want ] && [ ! -L $S/vendor-wake/want ]; then
+				loc=$($BB sed 's/[[:space:]]//g; /^$/d' $S/vendor-wake/want 2>/dev/null | $BB tr '\n' ',' | $BB sed 's/,$//')
+			fi
+			out=$($BB timeout -s KILL 120 /usr/local/bin/echod tools vendor-wake-adopt --system /android/system --store "$S" ${loc:+--locales "$loc"} 2>&1) || rc=$?
+			out=$(printf '%s' "$out" | $BB tr '\n' ' ')
+			if [ $rc -eq 0 ]; then
+				$BB sync
+				say "vendor-wake: ${out:-ok}"
+			else
+				say "vendor-wake: adopt failed (rc=$rc): $out"
+			fi
+		fi
+		$BB umount /android
+		lock_store
+	else
+		say "vendor-wake: no system partition to adopt from"
 	fi
 }
 
@@ -220,7 +375,9 @@ if [ ! -e $FW/WIFI_RAM_CODE_8163 ]; then
 	fi
 	$BB sync
 fi
-adopt_audio_device
+adopt_system_etc audio_device.xml
+adopt_system_etc VolumeCurves.xml
+adopt_vendor_wake
 if [ -e $FW/WIFI_RAM_CODE_8163 ]; then
 	[ -L /etc/firmware ] || $BB rm -rf /etc/firmware
 	$BB ln -sfn $FW /etc/firmware
@@ -252,6 +409,7 @@ if [ -e $FW/WIFI_RAM_CODE_8163 ]; then
 		fi
 		say "audio coefficients at /vendor/etc/audio-algorithms"
 	fi
+	lock_store
 	/usr/local/bin/wmtup -patches $FW/ -power >> /data/techo5-linux/wmtup.log 2>&1 &
 	i=0
 	while [ $i -lt 45 ] && [ ! -e /sys/class/net/wlan0 ]; do $BB sleep 1; i=$((i + 1)); done
@@ -261,7 +419,9 @@ else
 fi
 
 # --- The network: the one set with wifi-set, or the one Fire OS saved (usr/local/sbin/techo5-net).
-IP=$(/usr/local/sbin/techo5-net)
+# T5_V6_EARLY: on a network with no IPv4 at all, stop waiting for a lease once it is plainly IPv6 only
+# (techo5#1063); this boot only logs the address. The rescue and wifi-set wait for IPv4 as before.
+IP=$(T5_V6_EARLY=1 /usr/local/sbin/techo5-net)
 say "address ${IP:-none}"
 
 # --- SSH belongs to the daemon (TECHO5 feature/security): it starts dropbear only while the SSH
@@ -272,7 +432,9 @@ KEYS=/data/misc/echolocal/ssh
 HOSTKEYS=/data/techo5-linux/dropbear
 if [ -d /data/techo5-linux ]; then
 	$BB mkdir -p $KEYS $HOSTKEYS
-	$BB chmod 700 $KEYS $HOSTKEYS
+	for p in $KEYS $HOSTKEYS; do
+		[ ! -L "$p" ] && $BB chmod 700 "$p"
+	done
 	[ -L /root/.ssh ] || $BB rm -rf /root/.ssh
 	$BB ln -sfn $KEYS /root/.ssh
 	[ -L /etc/dropbear ] || $BB rm -rf /etc/dropbear
@@ -280,9 +442,9 @@ if [ -d /data/techo5-linux ]; then
 	# Once, from before the daemon ran SSH: the key and host key boot.sh used, and the switch left on so
 	# the unit stays reachable the way it was (a new install starts with it off).
 	OLD=/data/techo5-linux/ssh
-	if [ -s $OLD/authorized_keys ] && [ ! -e $KEYS/authorized_keys ]; then
+	if [ -s $OLD/authorized_keys ] && [ ! -L $OLD/authorized_keys ] && [ ! -e $KEYS/authorized_keys ] && [ ! -L $KEYS/authorized_keys ]; then
 		$BB cp $OLD/authorized_keys $KEYS/authorized_keys
-		$BB chmod 600 $KEYS/authorized_keys
+		[ ! -L $KEYS/authorized_keys ] && $BB chmod 600 $KEYS/authorized_keys
 		[ -s $OLD/dropbear_ed25519_host_key ] && [ ! -e $HOSTKEYS/dropbear_ed25519_host_key ] &&
 			$BB cp $OLD/dropbear_ed25519_host_key $HOSTKEYS/dropbear_ed25519_host_key
 		STATE=/data/misc/echolocal/state.json
@@ -304,10 +466,11 @@ fi
 # TECHO5's images, so a Dot that stays up for months stays on time, and one whose first half hour had
 # no time server gets its clock when one answers.
 gw=$($BB route -n 2>/dev/null | $BB awk '$1 == "0.0.0.0" { print $2; exit }')
-# The home's own time server, set on the setup page (echod feature/timezone), is asked first.
-own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-Za-z0-9.:-')
+# The peers (etc/techo5/ntp.sh): the home's own time server set on the setup page first, else the ones the
+# network offered over DHCP, then the internet's.
+. /etc/techo5/ntp.sh
 ( n=0
-	until $BB timeout -s KILL 40 $BB ntpd -n -q ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /tmp/ntpd.log 2>&1; do
+	until $BB timeout -s KILL 40 $BB ntpd -n -q $(t5_ntp_peers) > /run/techo5/ntpd.log 2>&1; do
 		n=$((n + 1))
 		[ $n -ge 30 ] && { echo "techo5-dot boot: clock not set yet, no time server answered; ntpd keeps trying" > /dev/kmsg; break; }
 		$BB sleep 60
@@ -317,7 +480,7 @@ own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-
 		: > /run/techo5/ntp-set # echod: NTP has the clock, Home Assistant's time leaves it alone
 		echo "techo5-dot boot: clock $($BB date)" > /dev/kmsg
 	fi
-	exec $BB ntpd -n -S /etc/techo5/ntp-event.sh ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /dev/null 2>&1 ) &
+	t5_ntp_keep ) &
 
 # --- The services' own users, which their packages' install scripts would have made. Before the system
 # bus starts, whoever starts it (techo5-bt, or the daemon for AirPlay and Spotify Connect): a bus policy
@@ -337,6 +500,22 @@ $BB grep -q '^inet:' /etc/group || echo 'inet:x:3003:' >> /etc/group
 for u in avahi streaming; do
 	$BB grep -Eq "^inet:.*[:,]$u(,|\$)" /etc/group || $BB sed -i -E "/^inet:/{s/:\$/:$u/;t;s/\$/,$u/}" /etc/group
 done
+# The sign-in hotspot's DHCP and DNS (TECHO5's echod feature/portal): dnsmasq drops root for a user of its
+# own once its sockets are open, owning nothing but the hotspot's leases, in inet (3003) for the sockets it
+# opens to the name servers after, as on the Shows (uid and gid 90). Not made where 90 is somebody else's:
+# with no techo5-dns the daemon offers no hotspot rather than run dnsmasq as root.
+if [ -x /usr/sbin/dnsmasq ] && ! $BB grep -q '^techo5-dns:' /etc/passwd; then
+	if $BB cut -d: -f3 /etc/passwd | $BB grep -qx 90 ||
+		$BB grep -v '^techo5-dns:' /etc/group | $BB cut -d: -f3 | $BB grep -qx 90; then
+		echo "techo5-dot boot: uid or gid 90 is taken; no techo5-dns, so no sign-in hotspot" > /dev/kmsg
+	else
+		$BB grep -q '^techo5-dns:' /etc/group || echo 'techo5-dns:x:90:' >> /etc/group
+		echo 'techo5-dns:x:90:90:techo5-dns:/var/empty:/sbin/nologin' >> /etc/passwd
+	fi
+fi
+if $BB grep -q '^techo5-dns:' /etc/passwd; then
+	$BB grep -Eq "^inet:.*[:,]techo5-dns(,|\$)" /etc/group || $BB sed -i -E "/^inet:/{s/:\$/:techo5-dns/;t;s/\$/,techo5-dns/}" /etc/group
+fi
 
 # --- Bluetooth, in the background: the daemon does not wait for it (usr/local/sbin/techo5-bt).
 /usr/local/sbin/techo5-bt > /dev/null 2>&1 &
@@ -372,6 +551,7 @@ say "ready at $($BB date)"
 		case "$($BB cat $S/slots/$SLOT.state 2>/dev/null)" in
 		trial*)
 			echo "techo5-dot boot: slot $SLOT on trial never became healthy; rebooting to spend a try" > /dev/kmsg
+			echo recovery > /data/techo5-linux/restart-reason 2>/dev/null
 			$BB sync
 			$BB reboot
 			;;
@@ -381,3 +561,16 @@ say "ready at $($BB date)"
 		esac
 	fi
 ) &
+
+# Anything of the owner's, as on TECHO5's images, kept on userdata because the root filesystem is
+# replaced by an update: a helper that has to be running all the time, a mount, a tunnel. Executable,
+# or it is not started, and in the background with its output captured, so a script that fails cannot
+# hold up the daemon or hide why. Last, after the daemon has been let start and the health check is
+# under way, so neither waits on it. One previous boot's output is kept, so a helper that chatters
+# cannot grow the file forever; and appended to, like every log here, so techo5-logs can empty it in
+# place during a long boot.
+if [ -x /data/techo5-linux/rc.local ]; then
+	$BB mv -f /data/techo5-linux/rc.local.log /data/techo5-linux/rc.local.log.1 2>/dev/null
+	(/data/techo5-linux/rc.local >> /data/techo5-linux/rc.local.log 2>&1) &
+	say "rc.local started"
+fi

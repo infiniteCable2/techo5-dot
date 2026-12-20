@@ -26,8 +26,22 @@ own TWRP: hold Volume-Down while powering on for fastboot, `fastboot flash recov
 backups/<serial>/recovery.img`, let it boot TWRP, and `adb shell sh /cache/techo5/back-to-linux.sh` puts
 back the last image that booted healthy.
 
-On the Echo Dot 3rd gen the image is built on the unit's own stock kernel, from the backup of the boot slot
-Fire OS runs in (backups/<serial>/boot_a.img or boot_b.img), and its TWRP backup is swdl.img.
+On the Echo Dot 5th gen (cannoli) the boot image is the UBI volume boot_b on NAND. It is built as the installer
+builds it, from the unit's own backup (backups/<serial>/m0, kept by tools/install-cannoli.py), checked against
+the volume and U-Boot's read length, and written with the unit's `ubiblock update` after the old one is kept
+(boot_b-prev.img in the store and here) and read back by sha256. The unit is not rebooted by it. An image
+on the unit without cannoli_hwfixup.ko (no sound card, no LED ring) is refused unless --hwfixup adds the
+module (a ramdisk change to accept) or --no-hwfixup keeps it without one.
+
+On the Echo Dot 4th gen (brownie) the boot image is likewise the UBI volume boot_b on NAND (signed 8349
+kernel and device tree, shell-only ramdisk; Wi-Fi, SSH and DSP firmware remain in system_b's payload). It is
+built by tools/linux/build-brownie-image.py from Fire OS 8349's stock boot.img (found in backups/<serial>/ or
+brownie-work/unit/boot.img, or passed with --boot), checked against the volume and U-Boot's read length, and
+written with the unit's `ubiupdatevol` after the old one is kept and read back by sha256. The unit is not
+rebooted by it.
+
+On the Echo Dot 3rd gen and the Echo Input the image is built on the unit's own stock kernel, from the backup
+of the boot slot Fire OS runs in (backups/<serial>/boot_a.img or boot_b.img), and its TWRP backup is swdl.img.
 """
 import argparse
 import os
@@ -37,8 +51,10 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from techo5lib import default_dir, fail, md5, need, note, run_main, step  # noqa: E402
-from dotimage import BOARD_TYPE_IDS, KERNEL_61_VERSIONS, DotRelease, build_boot_image, kernel_board, kernel_is_61  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+from techo5lib import default_dir, fail, head_is_android, md5, need, note, run_main, step  # noqa: E402
+from dotimage import (BOARD_NAMES, BROWNIE_TYPE_IDS, CANNOLI_TYPE_ID, BOARD_TYPE_IDS, KERNEL_61_VERSIONS, DotRelease, build_boot_image,  # noqa: E402
+                      donut_platform, is_techo5_image, kernel_board, kernel_is_61)
 
 
 def main():
@@ -54,11 +70,40 @@ def main():
     ap.add_argument('--backups', default=default_dir('TECHO5_BACKUPS', 'backups'))
     ap.add_argument('--work', default=default_dir('TECHO5_WORK', 'build'))
     ap.add_argument('--ssh', default='ssh')
+    ap.add_argument('--inputs', default=default_dir('TECHO5_INPUTS', 'inputs'),
+                    help="Echo Dot 4th / 5th gen: the build inputs (docs/building.md)")
+    ap.add_argument('--boot', help="Echo Dot 4th gen: Fire OS 8349's stock boot.img (default <backups>/<serial>/ or brownie-work/unit/boot.img)")
+    ap.add_argument('--hwfixup', help='Echo Dot 5th gen: cannoli_hwfixup.ko (default build/cannoli-hwfixup/, else <backups>/<serial>/builds/, '
+                    'when the image on the unit has one; added to an image without one only when given)')
+    ap.add_argument('--no-hwfixup', action='store_true',
+                    help='Echo Dot 5th gen: rebuild an image that has no cannoli_hwfixup.ko without one (no speaker, '
+                         'microphones, wake word or LED ring); without this or --hwfixup such an image is refused')
+    ap.add_argument('--wpa-supplicant', help="Echo Dot 5th gen: build-wpa-supplicant.sh's (default build/wpa_supplicant/)")
+    ap.add_argument('--dry-run', action='store_true',
+                    help="Echo Dot 4th / 5th gen: every read-only and local step, then stop: nothing is written to the unit or to --backups")
+    ap.add_argument('--accept-ramdisk-changes', metavar='DIGEST',
+                    help="Echo Dot 4th / 5th gen: accept the ramdisk changes a --dry-run listed under this digest (never Wi-Fi, SSH, the shell or drivers)")
+    ap.add_argument('--forget-previous', action='store_true', help="Echo Dot 4th / 5th gen: once the unit has booted the new boot_b healthy, remove boot_b-prev.img from its store (checked)")
+    ap.add_argument('--stage', metavar='ROOTFS_TAR_GZ',
+                    help="Echo Dot 4th / 5th gen: stage this release rootfs .tar.gz for in-place unpack at the next boot "
+                         "(bridges a unit whose running release predates in-place updates; after boot_b is updated, or alone with --stage-only)")
+    ap.add_argument('--stage-only', action='store_true',
+                    help="Echo Dot 4th / 5th gen, with --stage: stage the rootfs without rebuilding or writing boot_b "
+                         "(requires boot_b to already hold an in-place-capable ramdisk)")
+    ap.add_argument('--drop-spare-slot', action='store_true',
+                    help="Echo Dot 4th / 5th gen, with --stage: when the store is short of room and a spare slot "
+                         "exists that is neither active nor booted, remove only that slot (checked again over SSH) "
+                         "and re-check free space")
+    ap.add_argument('--keep', action='store_true', help="Echo Dot 4th / 5th gen, with --dry-run: keep the temporary folder with the built image")
+    ap.add_argument('--bundle', help="Echo Dot 5th gen: firebreak's bundle (boot_a.img, uboot_b.img), when the backup's manifest lacks them")
+    ap.add_argument('--hwfixup-args', default=None,
+                    help="Echo Dot 5th gen: its parameters; default the ones in the image the unit boots now")
     a = ap.parse_args()
     need(a.ssh, 'an OpenSSH client (built into Windows 10 and later, Linux and macOS)')
 
     unit = os.path.join(a.backups, a.serial)
-    os.makedirs(a.work, exist_ok=True)
+    if not a.dry_run:
+        os.makedirs(a.work, exist_ok=True)
     image = os.path.join(unit, 'techo5-dot-linux-next.img')
 
     target = 'root@' + a.address
@@ -76,17 +121,84 @@ def main():
     rc, out = remote("echo type=$({ cat /proc/idme/device_type_id || cat /proc/device-tree/idme/device_type_id/value; } "
                      "2>/dev/null | tr -d '\\000'); "
                      "echo slot=$(sed -n 's/.*androidboot.slot_suffix=\\([^ ]*\\).*/\\1/p' /proc/cmdline); "
-                     "echo release=$(uname -r)")
+                     "echo release=$(uname -r); "
+                     "echo techo5=$(head -n 1 /etc/techo5-release 2>/dev/null)")
     m = re.search(r'^type=(\S*)$', out, re.M)
     if rc != 0 or not m:
         fail('could not read the board over SSH from %s (%s); nothing was flashed' % (a.address, out or 'no output'))
-    board = BOARD_TYPE_IDS.get(m.group(1))
+    type_id = m.group(1)
+    if type_id == CANNOLI_TYPE_ID:
+        import update_boot_cannoli
+        if a.kernel or a.no_bluetooth_kernel or a.linux_61 or a.linux_318:
+            fail('the Echo Dot 5th gen keeps the unit\'s own kernel; leave out --kernel, --no-bluetooth-kernel, --linux-61 and --linux-318')
+        if a.boot:
+            fail('--boot is for the Echo Dot 4th gen (brownie); the Echo Dot 5th gen uses --backups or --bundle')
+        if a.forget_previous:
+            if a.dry_run:
+                fail('--forget-previous removes a file and cannot be combined with --dry-run')
+            if a.stage or a.stage_only or a.drop_spare_slot:
+                fail('--forget-previous cannot be combined with --stage or --drop-spare-slot')
+            update_boot_cannoli.forget_previous(a, remote)
+            return
+        if a.drop_spare_slot:
+            if not a.stage:
+                fail('--drop-spare-slot requires --stage <rootfs.tar.gz>')
+            if a.dry_run:
+                fail('--drop-spare-slot removes a slot on the unit and cannot be combined with --dry-run')
+        if a.stage_only:
+            if not a.stage:
+                fail('--stage-only requires --stage <rootfs.tar.gz>')
+            if (a.accept_ramdisk_changes or a.hwfixup or a.no_hwfixup or a.hwfixup_args is not None or
+                    a.bundle or a.wpa_supplicant or a.keep):
+                fail('--stage-only does not rebuild boot_b; leave out --accept-ramdisk-changes, --hwfixup, '
+                     '--no-hwfixup, --hwfixup-args, --bundle, --wpa-supplicant and --keep')
+            update_boot_cannoli.stage_only(a, ssh, remote, os.path.dirname(HERE))
+            return
+        update_boot_cannoli.update(a, ssh, remote, os.path.dirname(HERE))
+        return
+    t = re.search(r'^techo5=(.*)$', out, re.M)
+    is_brownie = (type_id in BROWNIE_TYPE_IDS or
+                  (type_id not in BOARD_TYPE_IDS and bool(t and t.group(1).strip().startswith('techo5-brownie'))))
+    if is_brownie:
+        import update_boot_brownie
+        if a.kernel or a.no_bluetooth_kernel or a.linux_61 or a.linux_318:
+            fail('the Echo Dot 4th gen keeps the unit\'s own kernel; leave out --kernel, --no-bluetooth-kernel, --linux-61 and --linux-318')
+        if a.hwfixup or a.no_hwfixup or a.hwfixup_args is not None or a.bundle or a.wpa_supplicant:
+            fail('the Echo Dot 4th gen has no hwfixup, bundle or wpa_supplicant in boot_b; leave out --hwfixup, --no-hwfixup, '
+                 '--hwfixup-args, --bundle and --wpa-supplicant')
+        if a.forget_previous:
+            if a.dry_run:
+                fail('--forget-previous removes a file and cannot be combined with --dry-run')
+            if a.stage or a.stage_only or a.drop_spare_slot:
+                fail('--forget-previous cannot be combined with --stage or --drop-spare-slot')
+            update_boot_brownie.forget_previous(a, remote)
+            return
+        if a.drop_spare_slot:
+            if not a.stage:
+                fail('--drop-spare-slot requires --stage <rootfs.tar.gz>')
+            if a.dry_run:
+                fail('--drop-spare-slot removes a slot on the unit and cannot be combined with --dry-run')
+        if a.stage_only:
+            if not a.stage:
+                fail('--stage-only requires --stage <rootfs.tar.gz>')
+            if a.accept_ramdisk_changes or a.boot or a.keep:
+                fail('--stage-only does not rebuild boot_b; leave out --accept-ramdisk-changes, --boot and --keep')
+            update_boot_brownie.stage_only(a, ssh, remote, os.path.dirname(HERE))
+            return
+        update_boot_brownie.update(a, ssh, remote, os.path.dirname(HERE))
+        return
+    board = BOARD_TYPE_IDS.get(type_id)
     if not board:
-        fail("%s reports device type id '%s', not an Echo Dot 2nd gen (biscuit), an Echo 2nd gen (radar) or an "
-             "Echo Dot 3rd gen (donut); nothing was flashed" % (a.address, m.group(1)))
-    donut = board == 'donut'
+        fail("%s reports device type id '%s', not an Echo Dot 2nd gen (biscuit), an Echo 2nd gen (radar), an "
+             "Echo Dot 3rd gen (donut), an Echo Input (cupcake), an Echo Dot 4th gen (brownie) or an Echo Dot 5th gen (cannoli); nothing was flashed" % (a.address, type_id))
+    if a.stage or a.stage_only or a.drop_spare_slot:
+        fail('--stage is for the Echo Dot 4th / 5th gen (in-place updates); the %s updates A/B from Home Assistant' % BOARD_NAMES[board])
+    if a.dry_run or a.forget_previous:
+        fail('--dry-run and --forget-previous are for the Echo Dot 4th / 5th gen; nothing was flashed on the %s' % BOARD_NAMES[board])
+    # The Echo Input (cupcake) is the Dot 3's board, and takes the Dot 3's image (dotimage.DONUT_BOARDS).
+    donut = donut_platform(board)
     if donut and (a.kernel or a.no_bluetooth_kernel):
-        fail('the Echo Dot 3 always runs its own kernel; leave out --kernel and --no-bluetooth-kernel')
+        fail('the %s always runs its own kernel; leave out --kernel and --no-bluetooth-kernel' % BOARD_NAMES[board])
     if (a.linux_61 or a.linux_318) and board not in KERNEL_61_VERSIONS:
         fail('--linux-61 and --linux-318 are for the Echo 2nd gen (radar); this is %s' % board)
     if (a.linux_61 or a.linux_318) and (a.kernel or a.no_bluetooth_kernel):
@@ -98,13 +210,20 @@ def main():
     # recovery is the unit's TWRP backup; donor the image the new one is built on (installer, step 2).
     recovery = os.path.join(unit, 'swdl.img' if donut else 'recovery.img')
     if not os.path.exists(recovery):
-        fail('no TWRP backup for %s at %s (the installer keeps one; --backups points elsewhere)' % (a.serial, recovery))
+        fail('no TWRP backup for %s at %s (the installer keeps one; --backups points elsewhere, or take a fresh '
+             'set over SSH with: python3 tools/backup-dot.py --serial %s --address %s)'
+             % (a.serial, recovery, a.serial, a.address))
+    if not head_is_android(recovery) or is_techo5_image(recovery):
+        fail("%s is not the unit's TWRP Android boot image; nothing was flashed" % recovery)
     donor = recovery
     if donut:
         s = re.search(r'^slot=(_[ab])$', out, re.M)
         donor = os.path.join(unit, 'boot%s.img' % (s.group(1) if s else '_a'))
         if not os.path.exists(donor):
-            fail('no backup of the boot slot at %s (the installer keeps one)' % donor)
+            fail('no backup of the boot slot at %s (the installer keeps one, or take it over SSH with: '
+                 'python3 tools/backup-dot.py --serial %s --address %s)' % (donor, a.serial, a.address))
+        if not head_is_android(donor):
+            fail('%s is not an Android boot image; nothing was flashed' % donor)
 
     step('boot image')
     rel = DotRelease(a.work, a.release, board)

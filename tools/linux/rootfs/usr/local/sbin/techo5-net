@@ -18,13 +18,46 @@ ANDROID=/data/misc/wifi/wpa_supplicant.conf
 KEPT=/data/techo5-linux/wpa_supplicant.conf
 CONF=/run/wpa_supplicant.conf
 LOG=/data/techo5-linux
-[ -d $LOG ] || LOG=/tmp
+[ -d $LOG ] || { LOG=/run/techo5; mkdir -p -m 0700 $LOG; }
 
 # The rescue initramfs has no /data, so it keeps to /run and the one network it was told about.
 [ -d /data/techo5-linux ] && CONF=$KEPT
 
-# To stderr only: under boot.sh that is the kernel log already, and at a console it is the terminal.
-say() { echo "techo5-net: $*" >&2; }
+# To stderr: under boot.sh that is the kernel log already, and at a console it is the terminal. On a slot on
+# trial boot.sh names its boot log on userdata in T5_BOOT_LOG (techo5-dot#140): the lines go there too,
+# uptime first, as do trace's, the steps reached, so a boot that stops in here can be read from the rescue.
+say() {
+	echo "techo5-net: $*" >&2
+	trace "$*"
+}
+# The log on userdata may be shared to ask for help, so it keeps no network identifiers: addresses and
+# MACs are replaced there (stderr keeps them), and the network's name is never passed to it.
+trace() {
+	[ -z "${T5_BOOT_LOG:-}" ] || echo "$(cut -d' ' -f1 /proc/uptime 2>/dev/null) techo5-net: $*" |
+		LC_ALL=C sed -E -e 's/([0-9A-Fa-f]{0,4}:){2,7}[0-9]{1,3}(\.[0-9]{1,3}){3}(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/<mac>/g' -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ipv4>/g' >> "$T5_BOOT_LOG" 2>/dev/null
+	return 0
+}
+
+# t5_dhcp_name: the Dot's configured name as a DNS label for DHCP option 12: the name file's first
+# line in lower case, every run of anything but a-z and 0-9 one "-", cut to 63 characters and only then
+# no "-" at either end. Byte by byte (LC_ALL=C), so a letter outside ASCII is a "-" whatever the locale.
+# Falls back to "techo5" while the unit has no name yet. TECHO5's lib/wifi dhcpLabel is the same rule,
+# for the client the daemon starts itself. T5_NAME_FILE is for the tests.
+t5_dhcp_name() {
+	_t5_n=$(head -n 1 "${T5_NAME_FILE:-/data/misc/echolocal/name}" 2>/dev/null | LC_ALL=C tr 'A-Z' 'a-z' |
+		LC_ALL=C sed 's/[^a-z0-9]/-/g; s/--*/-/g' | cut -c1-63 | LC_ALL=C sed 's/^-//; s/-$//')
+	[ -n "$_t5_n" ] || _t5_n=techo5
+	echo "$_t5_n"
+}
+
+# t5_dhcp_args: udhcpc options that send the hostname (option 12) and ask the DHCP server to
+# update the DNS name: "-x hostname:<name> -F <name>", and to send the network's time servers
+# (option 42, "-O ntpsrv", which the udhcpc script keeps for the clock). Unquoted at the call site so
+# the options arrive as six words.
+t5_dhcp_args() {
+	_t5_n=$(t5_dhcp_name)
+	echo "-x hostname:$_t5_n -F $_t5_n -O ntpsrv"
+}
 
 # android_network <file>: one network Fire OS saved, as two lines on stdout - the name, then the key,
 # both still in the syntax wpa_supplicant reads them in, and the key line empty for an open network.
@@ -59,14 +92,53 @@ android_network() {
 # associate starts the supplicant against $CONF and waits for it to get somewhere.
 associate() {
 	mkdir -p /run/wpa
+	trace "starting wpa_supplicant ($from)"
 	wpa_supplicant -B -i wlan0 -D nl80211 -c $CONF >> $LOG/wpa.log 2>&1
+	trace "wpa_supplicant started; waiting for the association"
 	i=0
 	while [ $i -lt 45 ]; do
-		[ "$(wpa_cli -p /run/wpa status 2>/dev/null | sed -n 's/^wpa_state=//p')" = COMPLETED ] && return 0
+		[ "$(wpa_cli -p /run/wpa status 2>/dev/null | sed -n 's/^wpa_state=//p')" = COMPLETED ] &&
+			{ trace "associated after ${i}s"; return 0; }
 		sleep 1
 		i=$((i + 1))
 	done
 	say "not associated after 45 s ($from)"
+	return 1
+}
+
+# ipv6_up: whether wlan0 is on an IPv6 network on its own: a global address (a unique local one counts)
+# in use - not temporary, deprecated, still being checked or failed - and a default route out of it, as
+# a router's advertisement gives. Read from the kernel's lists, which every busybox can read. The same
+# test as TECHO5's techo5-lib.sh, t5_ipv6_up.
+ipv6_up() {
+	pn=${T5_PROC_NET:-/proc/net}
+	awk '
+	function hx(s,  n, k) { n = 0; s = tolower(s); for (k = 1; k <= length(s); k++) n = n * 16 + index("0123456789abcdef", substr(s, k, 1)) - 1; return n }
+	# Scope 00 is global; flags 01 temporary, 08 failed, 20 deprecated, 40 tentative.
+	$6 == "wlan0" && $4 == "00" { f = hx($5); if (f % 2 == 0 && int(f / 8) % 2 == 0 && int(f / 32) % 2 == 0 && int(f / 64) % 2 == 0) ok = 1 }
+	END { exit !ok }' "$pn/if_inet6" 2>/dev/null || return 1
+	awk '$1 == "00000000000000000000000000000000" && $2 == "00" && $10 == "wlan0" { ok = 1 } END { exit !ok }' \
+		"$pn/ipv6_route" 2>/dev/null
+}
+
+# lease_wait <seconds>: wait up to that long for an IPv4 address on wlan0, left in IP. Returns 0 with one,
+# 1 without. Only when the caller asks for it (T5_V6_EARLY=1, the normal boot, which only logs the
+# address), a network with no IPv4 at all (techo5#1063) ends the wait early, returning 2, once it is
+# plainly IPv6 only (ipv6_up), with still no lease after T5_V6_GRACE seconds (5), which a router that
+# hands out both has long answered by. The rescue and wifi-set need an IPv4 address (rescue SSH, the
+# address they report), so they never ask and wait as long as before. The lease client goes on in the
+# background for a lease that comes later.
+lease_wait() {
+	IP=
+	i=0
+	while [ $i -lt "$1" ]; do
+		# ifconfig rather than ip: the static busybox is not built with every applet.
+		IP=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1)
+		[ -n "$IP" ] && return 0
+		[ "${T5_V6_EARLY:-0}" = 1 ] && [ $i -ge ${T5_V6_GRACE:-5} ] && ipv6_up && return 2
+		sleep 1
+		i=$((i + 1))
+	done
 	return 1
 }
 
@@ -75,7 +147,12 @@ lease() {
 	# busybox's client hands a lease to a script or throws it away. It stays running (no -q), so the
 	# lease is renewed: a client that quits after the first lease keeps an address the router later
 	# gives away.
-	cat > /run/udhcpc.sh <<'EOF'
+	# In root's own folder, written beside itself and moved into place: the client runs it as root, and a
+	# file another user left at a name in /run (writable by anyone before the images mounted it 0755)
+	# would keep its owner through cat >, and be run.
+	mkdir -p -m 0700 /run/techo5
+	rm -f /run/techo5/udhcpc.sh.new
+	cat > /run/techo5/udhcpc.sh.new <<'EOF'
 #!/bin/sh
 case "$1" in
 deconfig)
@@ -88,22 +165,61 @@ bound | renew)
 		route add default gw "${router%% *}" dev "$interface"
 	fi
 	[ -n "$dns" ] && { for s in $dns; do echo "nameserver $s"; done > /etc/resolv.conf; }
+	# NTP servers the network offered (option 42), kept in RAM for the clock (etc/techo5/ntp.sh) and the
+	# setup page's time server card. Only valid IPv4 addresses are kept (t5_ntp_ip, before the four are counted), four at most: the file ends up as
+	# ntpd's arguments, and a network's answer is not trusted to be only addresses. A renew with the same
+	# servers changes nothing; the long-running ntpd notices a changed list and starts again.
+	t5_ntp_ip() {
+		# Four decimal octets, 0-255, no leading zeros; not 0/8, 127/8, or 224.0.0.0 and above (multicast,
+		# reserved, broadcast), none of which a time server can be.
+		case "$1" in "" | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+		_t5_ifs=$IFS; IFS=.
+		set -- $1
+		IFS=$_t5_ifs
+		[ $# -eq 4 ] || return 1
+		_t5_first=$1
+		for _t5_o in "$@"; do
+			case "$_t5_o" in 0) continue ;; 0* | ????*) return 1 ;; esac
+			[ "$_t5_o" -le 255 ] || return 1
+		done
+		[ "$_t5_first" -ne 0 ] && [ "$_t5_first" -ne 127 ] && [ "$_t5_first" -lt 224 ]
+	}
+	ntp=
+	n=0
+	for s in $ntpsrv; do
+		t5_ntp_ip "$s" || continue
+		[ $n -lt 4 ] || break
+		ntp="$ntp $s"
+		n=$((n+1))
+	done
+	ntp=$(echo $ntp)
+	if [ "$ntp" != "$(echo $(cat /run/techo5/ntp-dhcp 2>/dev/null))" ]; then
+		mkdir -p /run/techo5
+		if [ -n "$ntp" ]; then
+			for s in $ntp; do echo "$s"; done > /run/techo5/ntp-dhcp.tmp && mv -f /run/techo5/ntp-dhcp.tmp /run/techo5/ntp-dhcp
+		else
+			rm -f /run/techo5/ntp-dhcp
+		fi
+	fi
 	;;
 esac
 EOF
-	chmod 755 /run/udhcpc.sh
-	udhcpc -i wlan0 -s /run/udhcpc.sh -b -t 8 -p /run/udhcpc.pid >> $LOG/udhcpc.log 2>&1
+	chmod 755 /run/techo5/udhcpc.sh.new && mv -f /run/techo5/udhcpc.sh.new /run/techo5/udhcpc.sh
+	# Started beside the wait rather than before it: run in the foreground the client holds the boot
+	# until a lease or its 8 tries of 3 s, and the wait (with its early stop on IPv6) would only start
+	# after. The wait is longer by those 24 s, so no lease is waited for less than before. -b keeps it
+	# going in the background after its tries, as before; its output goes to its log, not this script's,
+	# so a caller reading the address ($(techo5-net)) is not held open by it.
+	(udhcpc -i wlan0 -B -s /run/techo5/udhcpc.sh -b -t 8 -p /run/udhcpc.pid $(t5_dhcp_args)) < /dev/null >> $LOG/udhcpc.log 2>&1 &
+	trace "lease client started; waiting for an address"
 
-	i=0
-	while [ $i -lt 30 ]; do
-		# ifconfig rather than ip: the static busybox is not built with every applet.
-		IP=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p' | head -1)
-		[ -n "$IP" ] && break
-		sleep 1
-		i=$((i + 1))
-	done
-	[ -n "$IP" ] || { say "associated but no lease ($from)"; return 1; }
-	say "address $IP on $(wpa_cli -p /run/wpa status 2>/dev/null | sed -n 's/^ssid=//p') ($from)"
+	lease_wait 54
+	case $? in
+	2) say "no IPv4 lease after ${T5_V6_GRACE:-5}s, but on IPv6; not waiting longer ($from)"; return 1 ;;
+	1) say "associated but no lease ($from)"; return 1 ;;
+	esac
+	echo "techo5-net: address $IP on $(wpa_cli -p /run/wpa status 2>/dev/null | sed -n 's/^ssid=//p') ($from)" >&2
+	trace "address $IP ($from)"
 	echo "$IP"
 }
 
@@ -115,30 +231,76 @@ fi
 
 [ -e /sys/class/net/wlan0 ] || { say "no wlan0"; exit 1; }
 
-# Keep the unit's IPv6 addresses from spelling out its MAC. Linux builds the interface identifier
-# out of the hardware address by default, so a global address reads as the prefix the ISP handed out
-# followed by this Dot's own MAC, and goes on naming the hardware through every prefix change the
-# ISP ever makes. A random identifier says nothing and costs nothing here: the daemon is reached
-# over IPv4 and mDNS, never over IPv6.
+# ipv6_secret <file>: set secret to the unit's IPv6 stable secret (ipv6_private), making it the first
+# time: 16 bytes from the kernel's random source, written as an IPv6 address, which is how the kernel
+# takes it. One small file, written once, 0600, beside itself and moved into place, so a power cut
+# leaves either no secret or a whole one. Returns non-zero, secret empty, when none can be kept.
+ipv6_secret() {
+	sf=$1; secret=
+	s=$(cat "$sf" 2>/dev/null)
+	re='^[0-9a-f]{4}(:[0-9a-f]{4}){7}$'
+	if ! printf '%s\n' "$s" | grep -qE "$re"; then
+		sd=${sf%/*}
+		[ -d "$sd" ] || mkdir -p -m 0700 "$sd" 2>/dev/null || return 1
+		s=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | sed 's/..../&:/g; s/:$//')
+		printf '%s\n' "$s" | grep -qE "$re" || return 1
+		rm -f "$sf.new"
+		if ! (umask 077; printf '%s\n' "$s" > "$sf.new") || ! mv -f "$sf.new" "$sf"; then
+			rm -f "$sf.new"
+			return 1
+		fi
+		say "ipv6: a stable secret made for this unit's addresses"
+	fi
+	secret=$s
+}
+
+# ipv6_private: keep the unit's IPv6 addresses from spelling out its MAC, and keep its own address the
+# same from one boot to the next.
 #
-# addr_gen_mode is the setting that does it and wants Linux 4.5; this unit runs 3.18, so it will not
-# be there and the log says so rather than leaving it a silent difference between devices. Temporary
-# addresses are set either way, for anything the unit itself starts. Before the link comes up: the
-# identifier is chosen when the address is generated, and one already there does not change.
-ipv6mode=
-for w in default wlan0; do
-	d=/proc/sys/net/ipv6/conf/$w
-	[ -d $d ] || continue
-	[ -e $d/use_tempaddr ] && echo 2 > $d/use_tempaddr 2>/dev/null
-	[ -e $d/addr_gen_mode ] || continue
-	echo 3 > $d/addr_gen_mode 2>/dev/null
-	ipv6mode=$(cat $d/addr_gen_mode 2>/dev/null)
-done
-case "$ipv6mode" in
-3) say "ipv6: addresses take a random identifier, not this unit's MAC" ;;
-"") say "ipv6: this kernel has no addr_gen_mode; addresses carry this unit's MAC" ;;
-*) say "ipv6: addr_gen_mode stayed $ipv6mode; addresses may still carry this unit's MAC" ;;
-esac
+# Linux builds the interface identifier out of the hardware address by default, so a global address
+# reads as the prefix the ISP handed out followed by this Dot's own MAC, and goes on naming the
+# hardware through every prefix change the ISP ever makes. Stable privacy addresses (RFC 7217,
+# addr_gen_mode 2) take the identifier from a hash of the prefix, the interface and a secret of the
+# unit's own instead: nothing in it names the hardware, and on one network it stays the same across
+# reboots, so Home Assistant set up with the unit's IPv6 address finds it again (techo5#1063). The
+# secret is made once and kept at /data/misc/echolocal/ipv6-secret, root's alone; a wiped /data makes
+# a new one, and the rescue initramfs, with no /data, keeps none. Without it, addr_gen_mode 3 makes up
+# a new secret every boot, and the address with it. Temporary addresses (RFC 4941) are set either way,
+# for anything the unit itself starts.
+#
+# The secret wants Linux 4.0 and addr_gen_mode 4.5: the Dot 2's 3.18 has neither, and the log says so
+# rather than leaving it a silent difference between devices; the Dot 3's 4.4 has the secret alone,
+# which switches the interface to stable addresses as it is written. On "default" too, so an interface
+# the driver makes again later takes the same secret. Before the link comes up: the identifier is
+# chosen when the address is generated, and one already there does not change.
+ipv6_private() {
+	c=${T5_IPV6_CONF:-/proc/sys/net/ipv6/conf}
+	ipv6mode=; want=3; secret=
+	if [ -e "$c/default/stable_secret" ] && [ -d "${T5_IPV6_DATA:-/data/techo5-linux}" ]; then
+		ipv6_secret "${T5_IPV6_SECRET:-/data/misc/echolocal/ipv6-secret}"
+	fi
+	for w in default wlan0; do
+		d=$c/$w
+		[ -d "$d" ] || continue
+		[ -e "$d/use_tempaddr" ] && echo 2 > "$d/use_tempaddr" 2>/dev/null
+		# The secret first: the kernel refuses mode 2 while there is none.
+		trace "ipv6: $w"
+		if [ -n "$secret" ] && echo "$secret" > "$d/stable_secret" 2>/dev/null; then
+			want=2
+			ipv6mode=2
+		fi
+		[ -e "$d/addr_gen_mode" ] || continue
+		echo $want > "$d/addr_gen_mode" 2>/dev/null
+		ipv6mode=$(cat "$d/addr_gen_mode" 2>/dev/null)
+	done
+	case "$ipv6mode" in
+	2) say "ipv6: stable private addresses, from this unit's own secret, not its MAC" ;;
+	3) say "ipv6: addresses take a random identifier, not this unit's MAC; a new one each boot" ;;
+	"") say "ipv6: this kernel has no addr_gen_mode; addresses carry this unit's MAC" ;;
+	*) say "ipv6: addr_gen_mode stayed $ipv6mode; addresses may still carry this unit's MAC" ;;
+	esac
+}
+ipv6_private
 
 # A configuration already built is the one to use, networks and all — unless wifi-set has written a
 # network since, which is somebody at the unit saying which one it is to be on.
@@ -165,11 +327,13 @@ fi
 [ -n "$ssid" ] || { say "no network configured (wifi-set sets one)"; exit 1; }
 
 # An empty key is an open network, and says so: psk= with nothing after it is not a network at all.
+# scan_ssid=1 probes for the name by itself, which is the only way a hidden network is found (techo5-dot#47);
+# a visible one is joined the same.
 ( umask 077
   if [ -n "$psk" ]; then
-	printf 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tpsk=%s\n}\n' "$ssid" "$psk" > $CONF
+	printf 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n' "$ssid" "$psk" > $CONF
   else
-	printf 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tkey_mgmt=NONE\n}\n' "$ssid" > $CONF
+	printf 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tscan_ssid=1\n\tkey_mgmt=NONE\n}\n' "$ssid" > $CONF
   fi )
 associate || exit 1
 lease

@@ -127,17 +127,27 @@ def download(url, out):
 
 
 def download_checked(url, out, sha256):
-    """Keeps a download only once its sha256 is the one expected; one already there and right stays."""
+    """Keeps a download only once its sha256 is the one expected; one already there and right stays.
+    A download that comes out wrong is tried once more: a connection that dropped partway is the
+    likeliest cause. The error says how much arrived, which tells a cut-off download from one that
+    something on the way (antivirus that scans downloads, a proxy) changed."""
     if os.path.exists(out) and hash_file(out) == sha256:
         return
     partial = out + '.partial'
-    with _open(url) as r, open(partial, 'wb') as f:
-        shutil.copyfileobj(r, f, 1 << 20)
-    got = hash_file(partial)
-    if got != sha256:
+    for attempt in (1, 2):
+        with _open(url) as r, open(partial, 'wb') as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        got = hash_file(partial)
+        if got == sha256:
+            os.replace(partial, out)
+            return
+        size = os.path.getsize(partial)
         os.remove(partial)
-        fail('%s does not match its checksum (%s, wanted %s)' % (url, got, sha256))
-    os.replace(partial, out)
+        if attempt == 1:
+            print('   %s did not match its checksum (%d bytes arrived); downloading it again' % (url, size))
+    fail('%s does not match its checksum (%s, wanted %s; %d bytes arrived). Compare the size with the '
+         'one on the release page: fewer bytes is a connection that dropped, the same number is something '
+         'on the way changing the file, such as antivirus that scans downloads or a proxy' % (url, got, sha256, size))
 
 
 # ------------------------------------------------------------------------------------------ signatures
@@ -359,9 +369,14 @@ class Adb:
     def __init__(self, serial, exe='adb'):
         self.serial = serial
         self.cmd = tool(exe) + ['-s', serial]
+        # What adb is started with: its stdin, and anything else Popen takes. Set while a write must not be
+        # cut short by a Ctrl-C (install-cannoli.py's uninterrupted): no terminal to read it from, and on
+        # Windows a process group of its own, out of the console's Ctrl-C.
+        self.stdin, self.spawn = None, {}
 
     def run(self, *args):
-        return subprocess.run(self.cmd + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return subprocess.run(self.cmd + list(args), stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              **self.spawn)
 
     def state(self):
         r = self.run('get-state')
@@ -380,6 +395,10 @@ class Adb:
             r = self.run('push', local, remote)
             if r.returncode == 0:
                 return
+            said = (r.stderr or r.stdout).decode('utf-8', 'replace')
+            if 'No space left on device' in said:
+                # Not a dropped push: trying again only fills the same room.
+                fail('adb push %s: the unit has no room for it at %s (%s)' % (local, remote, said.strip()))
             if attempt < tries:
                 note('adb push %s dropped (try %d of %d); waiting and trying again' % (os.path.basename(local), attempt, tries))
                 time.sleep(10)
@@ -403,7 +422,7 @@ class Adb:
         self.run('wait-for-device')
 
     def reboot(self, target=None):
-        self.run(*(['reboot'] + ([target] if target else [])))
+        return self.run(*(['reboot'] + ([target] if target else [])))
 
 
 class Fastboot:
@@ -533,6 +552,73 @@ def ask_name(given, default):
         print('   One line of at most 31 characters, please.')
 
 
+def check_gift(a, **given):
+    """--for-someone-else leaves the Wi-Fi, the Home Assistant key and the name to the device's own
+    first-run routine, so it cannot be combined with a switch that sets any of them. Nor with an SSH key:
+    the device's first start wipes what an earlier owner left, SSH keys included. given maps each
+    switch to what it was given, e.g. check_gift(a, **{'--name': a.name})."""
+    if not a.for_someone_else:
+        return
+    clash = sorted(sw for sw, v in given.items() if v)
+    if clash:
+        fail("--for-someone-else leaves the name, Wi-Fi and key to the device's own setup, so it cannot be used with %s"
+             % ', '.join(clash))
+
+
+# --let-home-assistant-add: the marker echod reads in its state directory (layout.StateDir) on its first
+# start with a network, and the window it then opens for a Home Assistant to add the device
+# (echod/internal/feature/api/adopt_first.go).
+LET_ADD_MARKER = 'adopt-on-first-start'
+LET_ADD_MINUTES = 30
+# The first release whose daemon turns that marker into a window. An older daemon ignores the marker,
+# so a device installed from it with --let-home-assistant-add would have no key and no window, and
+# serve the zero key until somebody opened a window by hand.
+LET_ADD_MIN_RELEASE = (1, 6, 44)
+LET_ADD_HELP = ('write no Home Assistant key: Home Assistant adds the device with nothing typed, within %d minutes '
+                'of its first start on the network; name, Wi-Fi and SSH key are kept' % LET_ADD_MINUTES)
+
+
+def check_let_add(a, **given):
+    """--let-home-assistant-add writes no Home Assistant key and lets the first Home Assistant to add the
+    device set one, so it cannot be combined with a switch that names a key, or with --for-someone-else,
+    which leaves the key to the device's own setup already. given maps each switch to what it was given,
+    as for check_gift."""
+    if not a.let_home_assistant_add:
+        return
+    clash = sorted(sw for sw, v in given.items() if v)
+    if clash:
+        fail('--let-home-assistant-add writes no key and lets Home Assistant set one, so it cannot be used with %s'
+             % ', '.join(clash))
+
+
+def check_let_add_release(a, version):
+    """--let-home-assistant-add needs a release whose daemon knows the marker (LET_ADD_MIN_RELEASE).
+    version is the release's (vX.Y.Z), or None for images of one's own, which say nothing about it: those
+    are taken as they are, with a note."""
+    if not a.let_home_assistant_add:
+        return
+    if version is None:
+        note('--let-home-assistant-add: your own images must carry a daemon from v%d.%d.%d or later, '
+             'or the device ignores the marker and waits with no key' % LET_ADD_MIN_RELEASE)
+        return
+    m = re.match(r'^v(\d+)\.(\d+)\.(\d+)$', version)
+    if not m or tuple(int(x) for x in m.groups()) < LET_ADD_MIN_RELEASE:
+        fail('--let-home-assistant-add needs release v%d.%d.%d or later, and %s is older: its daemon does not '
+             'know the marker, and the device would wait with no key. Install a newer release with '
+             '--release, or leave the switch out and add the device with its key' % (LET_ADD_MIN_RELEASE + (version,)))
+
+
+def let_add_done(name):
+    """The closing words of an install with --let-home-assistant-add."""
+    return ("Home Assistant finds '%s' under Discovered: choose Add, with nothing to type, within %d minutes\n"
+            'of its first start on the network. Home Assistant sends the key it sets over your network\n'
+            'unencrypted, as it does for ESPHome devices, so do this on a network you trust. If the time runs\n'
+            "out, the device's setup page (Network, Let a Home Assistant add this device) opens another window.\n"
+            'Adding a device with nothing typed needs a recent Home Assistant (tested with 2026.9). SSH, when\n'
+            'given a key, starts once Home Assistant has added the device: not while it has no key.'
+            % (name, LET_ADD_MINUTES))
+
+
 def confirm(force, lines, word='ERASE'):
     """Asks once before something that cannot be undone from here, after saying what it is. --force
     answers for somebody who is not there to; without it and without a person, it stops."""
@@ -599,11 +685,12 @@ def new_api_key():
 
 
 def write_private(path, text):
-    """Writes a secret to a file only its owner can read. The mode is set as the file is created, so
-    there is no moment where it sits on disk readable by everyone else on the machine. Windows mostly
-    ignores POSIX modes, where the file simply inherits the folder's permissions as before."""
+    """Writes a secret, text or bytes, to a file only its owner can read. The mode is set as the file is
+    created, so there is no moment where it sits on disk readable by everyone else on the machine.
+    Windows mostly ignores POSIX modes, where the file simply inherits the folder's permissions as
+    before."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as f:
+    with os.fdopen(fd, 'wb' if isinstance(text, bytes) else 'w') as f:
         f.write(text)
 
 
@@ -635,11 +722,22 @@ def wifi_conf(ssid, passphrase):
 
 
 def ask_wifi(ssid):
+    # Windows asks for a hidden passphrase on its own console, which Git Bash's window (mintty) does
+    # not have: the question would go to a console nobody sees and wait for ever. There, stdin is a
+    # pipe rather than a console, so say how to get one instead.
+    if IS_WINDOWS and not sys.stdin.isatty():
+        fail("the Wi-Fi passphrase can't be asked for in this window (Git Bash has no Windows console for "
+             "a hidden prompt).\n   Run the installer in Command Prompt or PowerShell, or put winpty before "
+             "the command, or give the passphrase in a file (see --help).")
     import getpass
     return wifi_conf(ssid, getpass.getpass("   Passphrase for '%s': " % ssid))
 
 
 # ------------------------------------------------------------------------------------------ serial ports
+
+class ConsoleGone(OSError):
+    """The console went away while a command ran on it: the unit restarted, or its USB was pulled."""
+
 
 class SerialPort:
     """A serial port at 115200 8N1, raw, with non-blocking reads."""
@@ -722,16 +820,49 @@ class SerialPort:
                     time.sleep(0.01)
 
     def read(self):
+        """What has arrived, b'' when nothing has, and also when the port has gone (see alive)."""
         if IS_WINDOWS:
             buf = self._ctypes.create_string_buffer(4096)
             n = self._wintypes.DWORD()
-            if not self.k32.ReadFile(self.handle, buf, 4096, self._ctypes.byref(n), None):
+            # With the timeouts set at open, a read with nothing there succeeds with no bytes.
+            self.read_failed = not self.k32.ReadFile(self.handle, buf, 4096, self._ctypes.byref(n), None)
+            if self.read_failed:
                 return b''
             return buf.raw[:n.value]
         try:
             return os.read(self.fd, 4096)
         except BlockingIOError:
             return b''
+        except OSError:  # EIO and the like: hung up under us; alive says so
+            return b''
+
+    def alive(self):
+        """Whether the port is still there: a unit that restarts, or a cable pulled, takes it away. A read
+        can't tell on POSIX: raw with VMIN and VTIME at 0, a quiet port reads b'' just as a hung-up one
+        does. A hung-up tty fails every ioctl, so its settings are asked for. On Windows, a read that
+        failed with the port no longer in the system's list of serial ports."""
+        if IS_WINDOWS:
+            if not getattr(self, 'read_failed', False):
+                return True
+            import winreg
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DEVICEMAP\SERIALCOMM') as k:
+                    i = 0
+                    while True:
+                        try:
+                            if winreg.EnumValue(k, i)[1] == self.name:
+                                return True
+                        except OSError:
+                            return False
+                        i += 1
+            except OSError:
+                return True  # the list can't be read: no reason to think the port is gone
+        import termios
+        try:
+            termios.tcgetattr(self.fd)
+        except (termios.error, OSError):
+            return False
+        return True
 
     def close(self):
         if IS_WINDOWS:
@@ -818,21 +949,61 @@ def list_consoles(ids):
 _ESCAPES = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
 
+def at_continuation(raw):
+    """Whether what a console printed after a newline ends at the shell's continuation prompt (PS2,
+    "> "): a line left open, a quote or a block, that the next command would only add to."""
+    text = _ESCAPES.sub('', (raw or b'').decode('utf-8', 'replace')).replace('\r', '')
+    return text.split('\n')[-1] == '> '
+
+
+# The longest line a unit's console shell takes as typed. The rescues' shell is Alpine's BusyBox ash,
+# whose line editing (FEATURE_EDITING_MAX_LEN=2048) drops what is typed past about 2 KB: the line never
+# runs, and the run would only end at its wait as "no answer". Measured with inputs/busybox.static on a
+# pty: 2060 bytes ran, 2062 did not (techo5-dot#119, where 2048-character base64 lines sent by hand
+# failed and 1024-character ones worked). Kept below that, markers and serial guard included.
+CONSOLE_LINE_MAX = 2000
+
+
+def console_line(command, tag):
+    """The line console_exchange types: the command between two markers printed from variables."""
+    return 'b=__T5BEGIN%s__; m=__T5END%s__; echo $b; %s; echo $m\n' % (tag, tag, command)
+
+
+def check_console_line(command, shown=None):
+    """Stops, before anything is typed, on a command the console's shell would drop as too long. The
+    message names only the first word of shown (default the command): the rest can hold a key."""
+    n = len(console_line(command, '0' * 8).encode('utf-8'))
+    if n > CONSOLE_LINE_MAX:
+        word = ((shown or command).split(None, 1) or [''])[0].rstrip(';')[:24]
+        fail('a console command (%s ...) is %d bytes on one line, more than the unit\'s console shell takes '
+             '(%d); nothing was sent' % (word, n, CONSOLE_LINE_MAX))
+
+
 def console_exchange(port, command, wait):
     """Runs one command on a console and returns what it printed, or None when no answer came. The
     markers are printed from variables and matched as whole lines, so the shell echoing the typed line
     (wrapped at 80 columns) never matches one."""
+    check_console_line(command)
     sp = SerialPort(port)
     try:
         sp.write(b'\n')
         time.sleep(0.4)
-        sp.read()
+        if at_continuation(sp.read()):
+            # A run cut short (Ctrl-C in the installer) can leave its command half typed and the shell at
+            # its continuation prompt, where every later command is lost (D#610): ^C ends that line. Only
+            # then, so a command still running is never interrupted by the next one. On the Echo Dot 5th
+            # gen's rescue console (setsid, so ^C is a SIGINT) it would be: what runs on a console has
+            # to stay safe to stop, never a write.
+            sp.write(b'\x03\n')
+            time.sleep(0.4)
+            sp.read()
         tag = secrets.token_hex(4)
         begin, end = '__T5BEGIN%s__' % tag, '__T5END%s__' % tag
-        sp.write(('b=%s; m=%s; echo $b; %s; echo $m\n' % (begin, end, command)).encode('utf-8'))
+        sp.write(console_line(command, tag).encode('utf-8'))
         buf = b''
         lines = []
         deadline = time.time() + wait
+        checked = time.time()
         while time.time() < deadline:
             chunk = sp.read()
             if chunk:
@@ -841,6 +1012,12 @@ def console_exchange(port, command, wait):
                 if end in lines:
                     break
             else:
+                # A unit that restarts mid-command takes the port with it: seen within seconds, rather
+                # than after the whole wait (techo5-spot#11).
+                if time.time() - checked >= 2:
+                    checked = time.time()
+                    if not sp.alive():
+                        raise ConsoleGone('%s went away' % port)
                 time.sleep(0.1)
         if end not in lines:
             return None
@@ -857,12 +1034,50 @@ def console_exchange(port, command, wait):
         sp.close()
 
 
+# What shows why a unit restarted under an installer step: the kernel's last console lines (pstore, or
+# /proc/last_kmsg on older kernels) and the rescue environment's log. The rescue init does not mount
+# pstore, so it is mounted first (harmless when it already is). The log is on userdata, where the
+# rescue init keeps it (LOGDIR in tools/linux/init).
+RESCUE_LOG = '/data/techo5-linux/rescue.log'
+EVIDENCE = ('mount -t pstore pstore /sys/fs/pstore 2>/dev/null; '
+            'cat /sys/fs/pstore/console-ramoops* /proc/last_kmsg 2>/dev/null | tail -200; '
+            'echo ----- rescue.log; tail -100 %s 2>/dev/null' % RESCUE_LOG)
+EVIDENCE_BY_HAND = ('mount -t pstore pstore /sys/fs/pstore 2>/dev/null\n'
+                    '   cat /sys/fs/pstore/console-ramoops* /proc/last_kmsg 2>/dev/null | tail -200\n'
+                    '   tail -100 ' + RESCUE_LOG)
+
+
+def collect_evidence(console, folder, name='restart-evidence.txt', seconds=180, every=5,
+                     sleep=time.sleep, clock=time.time):
+    """The unit restarted under a step. Waits up to seconds for it to come back on its rescue console,
+    saves EVIDENCE into folder/name and says where; or, when it does not come back, says what to run by
+    hand. Call it after reading console.gone, since a run that reaches the unit again clears it."""
+    note('waiting up to %d minutes for the unit to come back, to read why it restarted' % (seconds // 60))
+    text = None
+    deadline = clock() + seconds
+    while clock() < deadline and text is None:
+        text = console.run(EVIDENCE, 20)
+        if text is None:
+            sleep(every)
+    if text is None:
+        return ('The unit did not come back on its console in time. Once it has, collect these by hand\n'
+                '   on its USB console and keep them for the issue:\n   ' + EVIDENCE_BY_HAND)
+    out = os.path.join(folder, name)
+    os.makedirs(folder, exist_ok=True)
+    with open(out, 'w', encoding='utf-8') as f:
+        f.write(text + '\n')
+    return 'Attach this file to the issue: %s' % out
+
+
 class Console:
     """A unit's USB serial console, found by its serial number: the USB serial where the device reports
     it, else the androidboot.serialno on the kernel command line. Commands only ever run on that unit."""
 
     def __init__(self, serial, ids):
         self.serial, self.ids, self.port = serial, ids, None
+        # gone says why the last run's console went away under it (the unit restarted, or its USB was
+        # pulled), empty when it did not.
+        self.gone = ''
         # blocked is why the last port tried could not be opened, empty when it could. It used to be
         # dropped, so a console that was there all along but not this user's to open (Linux's dialout
         # group, or ModemManager holding it) looked the same as no console at all, for the whole wait.
@@ -874,6 +1089,8 @@ class Console:
     def _is_unit(self, port):
         try:
             out = console_exchange(port, 'grep -q androidboot.serialno=%s /proc/cmdline && echo IS-THE-UNIT' % self.serial, 3)
+        except ConsoleGone:  # it left while asked; not one that could not be opened
+            return False
         except OSError as e:
             self._opened(port, e)
             return False
@@ -887,8 +1104,9 @@ class Console:
                     '   group or ModemManager (see docs/install.md); anywhere, another program holding the port, such as\n'
                     '   a terminal left open on it. It can be fixed while this waits.' % self.blocked)
         if not list_consoles(self.ids):
-            return ("no console from the unit has appeared on USB yet. Keep the USB cable in; the unit's screen shows\n"
-                    '   what it is doing (RESCUE when the rescue environment is up).')
+            return ('no console from the unit has appeared on USB yet (a USB serial device, 1d6b:0104 on the\n'
+                    '   Dots). Keep the USB cable in. In a virtual machine, pass that device (or the whole USB port)\n'
+                    "   to it as well. A unit with a screen shows RESCUE when the rescue environment is up.")
         return ''
 
     def find(self):
@@ -905,7 +1123,13 @@ class Console:
                 return port
         return None
 
+    def _guarded(self, command):
+        return ('if grep -q androidboot.serialno=%s /proc/cmdline; then '
+                'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ( %s ); fi'
+                % (self.serial, command))
+
     def run(self, command, wait=8):
+        check_console_line(self._guarded(command), shown=command)
         sim = os.environ.get('TECHO5_CONSOLE_SIM')
         if sim:  # installer rehearsals: the command goes to a simulated unit
             r = subprocess.run([sys.executable, sim, self.serial, command], stdout=subprocess.PIPE)
@@ -917,11 +1141,15 @@ class Console:
         port = self.port or self.find()
         if not port:
             return None
-        guarded = ('if grep -q androidboot.serialno=%s /proc/cmdline; then '
-                   'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ( %s ); fi'
-                   % (self.serial, command))
+        self.gone = ''
         try:
-            out = console_exchange(port, guarded, wait)
+            out = console_exchange(port, self._guarded(command), wait)
+        except ConsoleGone as e:
+            # Not a port we could not open: it went while the command ran. Said apart from no answer,
+            # since what the command did on the unit before it went is not known.
+            self.gone = str(e)
+            self.port = None
+            return None
         except OSError as e:
             self._opened(port, e)
             self.port = None

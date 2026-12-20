@@ -65,6 +65,9 @@ without them.
   speaker is silent. `/system/vendor/etc/audio_device.xml` is a different, older file without them.
   `boot.sh` adopts the first into the store as `/store/techo5/audio_device.xml`, once, the same way
   as the firmware: it is Amazon's, so it is never in a published image.
+- `/system/etc/VolumeCurves.xml`: the level from 0 to 100 that each of the 31 volume steps plays at,
+  per output and stream. `boot.sh` adopts it into the store the same way, and the speaker's volume
+  steps follow its speaker music row.
 - `/system/vendor/etc/audio-algorithms/`: beamformer and filter-bank files (`AFE.cfg`, `asp.cfg`,
   `coefs_FBFV2_*`, `coefs_FilterBank_*`; not all named as on biscuit), plus the speaker tuning radar
   adds: `EQ_<n>.cfg` (one per volume step), `ParametricEQ.cfg`, `MBCL.cfg` and
@@ -102,7 +105,7 @@ with an older release a radar keeps its own kernel.
 Echo 2nd gen too. `tools/linux/build-kernel-61.sh` builds it at a pinned commit with its
 `mt8163_arm32_defconfig` and `tools/linux/kernel-61-radar.fragment` (what TECHO5 needs on top: 32 MMC
 minors so the partition numbers match, eventfd and friends for Go, the firewall's netfilter matches,
-`hci_vhci`, `uhid`, zram). Releases carry it as `techo5-dot-kernel-61-radar.zImage-dtb`. It's opt-in:
+`hci_vhci`, `uhid`, zram, and seccomp for the sandbox "Alexa (Amazon's engine)" runs in). Releases carry it as `techo5-dot-kernel-61-radar.zImage-dtb`. It's opt-in:
 
 ```
 python3 tools/install-dot.py --linux-61                                  # a new install
@@ -141,5 +144,5 @@ device tree.
 
 - Amazon's GPL kernel source, Echo_v2_src-6.5.7.1-20251024 (the `radar` board files and defconfig).
 - EchoLocal PR #64 (vithurshanselvarajah) and EchoMuse PR #687 (wilbowes, sascha-hemi): radar ports,
-  open at the time of writing; the `MFP Gpio Mute` and speaker EQ findings are theirs.
+  #64 open and #687 closed unmerged at the time of writing; the `MFP Gpio Mute` and speaker EQ findings are theirs.
 - amonet `mt8163-radar` and R0rt1z2's TWRP device tree.

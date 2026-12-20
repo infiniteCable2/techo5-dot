@@ -12,6 +12,8 @@
 #      reached 7000 in the last ten minutes) while its receiver runs. DLNA's SSDP
 #      searches (1900/udp, IPv4), so a music app looking for a player finds the Dot when it asks,
 #      rather than only after the Dot's next announcement.
+#      A plain (unencrypted) SIP line's calls come in through a rule the daemon puts first in INPUT for
+#      its server, to the line's port, while the line is open (TECHO5's feature/phone door.go).
 # Out: everything, as before.
 #
 # The kernel has iptables but not nftables, so the legacy tools are the ones that work.
@@ -51,20 +53,31 @@ for T in iptables-legacy ip6tables-legacy; do
 	# opens for each session, which the kernel picks, from a sender seen on 7000. Every packet to 7000 marks
 	# its sender, so one playing for hours stays marked: the daemon's jump goes in at 2, after loopback and
 	# before what is already established is taken in.
+	# Over IPv6 a sender is marked by its /64: one with privacy addresses (macOS by default) can open the
+	# session from its stable address and send the audio from a temporary one (TECHO5 #343). On a home network
+	# that /64 is the whole LAN, so for those ten minutes any IPv6 host on it reaches the ports above 1023.
+	# Each family has its own list, AIRPLAY and AIRPLAY6: the kernel keeps one list per name for both, with
+	# the mask of the rule that made it, so a shared name kept the IPv4 rules' whole-address mask.
 	$T -F TECHO5-AP2 2> /dev/null
 	$T -X TECHO5-AP2 2> /dev/null
+	list=AIRPLAY mask=
+	[ "$T" = ip6tables-legacy ] && list=AIRPLAY6 mask="--mask ffff:ffff:ffff:ffff::"
 	if [ -n "$AP2" ]; then
 		$T -N TECHO5-AP2 &&
-			$T -A TECHO5-AP2 -p tcp --dport 7000 -m recent --name AIRPLAY --set &&
+			$T -A TECHO5-AP2 -p tcp --dport 7000 -m recent --name $list $mask --set &&
 			$T -A TECHO5-AP2 -p tcp --dport 7000 -j ACCEPT &&
 			$T -A TECHO5-AP2 -p udp --dport 319:320 -j ACCEPT &&
-			$T -A TECHO5-AP2 -p tcp --dport 1024:65535 -m recent --name AIRPLAY --rcheck --seconds 600 -j ACCEPT &&
-			$T -A TECHO5-AP2 -p udp --dport 1024:65535 -m recent --name AIRPLAY --rcheck --seconds 600 -j ACCEPT ||
+			$T -A TECHO5-AP2 -p tcp --dport 1024:65535 -m recent --name $list $mask --rcheck --seconds 600 -j ACCEPT &&
+			$T -A TECHO5-AP2 -p udp --dport 1024:65535 -m recent --name $list $mask --rcheck --seconds 600 -j ACCEPT ||
 			ap2fail=1
 	fi
 done
 iptables-legacy -A INPUT -p udp --sport 67 --dport 68 -j ACCEPT
 iptables-legacy -A INPUT -p icmp -j ACCEPT
+# IGMP (protocol 2): a switch's or access point's queries for which groups the Dot is in. Dropped, they went
+# unanswered, and a network that snoops IGMP stopped passing the SSDP group's searches on to the Dot once its
+# membership timed out (TECHO5 #779). By number, never a name to look up. IPv6's own (MLD) is ICMPv6, let in below.
+iptables-legacy -A INPUT -p 2 -j ACCEPT
 iptables-legacy -A INPUT -p udp --dport 1900 -j ACCEPT
 ip6tables-legacy -A INPUT -p ipv6-icmp -j ACCEPT
 ip6tables-legacy -A INPUT -p udp --sport 547 --dport 546 -j ACCEPT

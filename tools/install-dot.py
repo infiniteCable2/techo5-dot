@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
-"""Take an unlocked Echo Dot 2 (biscuit), Echo 2nd gen (radar) or Echo Dot 3rd gen (donut) from Fire OS or
-TWRP to the TECHO5 Linux image, in one run.
+"""Take an unlocked Echo Dot 2 (biscuit), Echo 2nd gen (radar), Echo Dot 3rd gen (donut) or Echo Input
+(cupcake) from Fire OS or TWRP to the TECHO5 Linux image, in one run.
 
     python3 tools/install-dot.py
     python3 tools/install-dot.py --serial <serial> --dry-run
     python3 tools/install-dot.py --serial <serial> --name Kitchen
+    python3 tools/install-dot.py --serial <serial> --for-someone-else
 
 Run with nothing, it finds the unit (asking which, when there are several) and asks for a name when
 the unit has none. Every question has a switch, for running it from a script.
+
+--for-someone-else is for a Dot you are giving away. It asks for no Wi-Fi network, name or key, writes none,
+and marks the Dot to start its own setup when it is next powered on; the new owner's Home Assistant can then
+add it with nothing typed; it is given its network over Bluetooth with Improv. It cannot be used with --name,
+--wifi, --wifi-passphrase-file, --key-file or --ssh-key.
 
 Windows, Linux and macOS alike; needs Python 3 and adb. Nothing is built: the signed release (root
 filesystem, Bluetooth kernel, rescue packages) is downloaded and checked, and this unit's boot image is
 built from it and the unit's own recovery backup. What it does, stopping at the first thing not right:
 
-  1. checks the device: biscuit, radar or donut, Fire OS 6, adb as root, a saved Wi-Fi network (or asks)
+  1. checks the device: biscuit, radar, donut or cupcake, Fire OS 6, adb as root, a saved Wi-Fi network (or asks)
   2. backs up every partition that boots the unit into backups/<serial>/, each checked by md5
   3. gets the release and builds this unit's boot image
   4. keeps the unit's Home Assistant identity if it has one (EchoLocal's name and key), or makes one
   5. writes the boot image to the recovery partition (swdl on the Dot 3) and reads it back
   6. unpacks the root filesystem into slot a of the store on the cache partition (userdata on the Dot 3)
-  7. arms the Linux boot, reboots, and waits on the unit's USB console for a healthy boot
+  7. arms the Linux boot, reboots, and waits on the unit USB console for a healthy boot
 
 The Echo Dot 3rd gen differs in three places: it has no recovery partition, so the image goes where
 kaeru boots recovery from (swdl, which held TWRP); the image carries the unit's own stock kernel, from
 the boot slot Fire OS runs in, since TWRP's kernel is another build; and the store is on userdata, the
-cache partition being 32 MB.
+cache partition being 32 MB. The Echo Input (cupcake) is the Dot 3's board without a speaker, and installs
+exactly as the Dot 3 does, with the same release files.
 
-Prerequisites on the Dot: unlocked (amonet on the Dot 2 boards, kamakiri on the Dot 3), Fire OS 6574.1
-in its system slots, and either in TWRP or in Fire OS with adb as root. Step by step from a stock Dot:
+Prerequisites on the Dot: unlocked (amonet on the Dot 2 boards, kamakiri on the Dot 3 and the Echo Input),
+Fire OS 6 in its system slots (6574.1 or 6575.1; 6.5.7.5 on the Echo Input), and either in TWRP or in Fire OS with adb as root. Step by step from a stock Dot:
 https://github.com/HuskerMinion/techo5/blob/main/docs/getting-started.md
 """
 import argparse
@@ -43,11 +50,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from techo5lib import wifi_conf as techo5_wifi_conf  # noqa: E402
-from techo5lib import (CONSOLE_DOT, CONSOLE_TECHO5, Adb, Console, ask, ask_name, ask_wifi, check_serial_access,  # noqa: E402
+from techo5lib import (CONSOLE_DOT, CONSOLE_TECHO5, Adb, Console, ask, ask_name, ask_wifi, check_gift, check_serial_access,  # noqa: E402
                        console_hint, default_dir, download_checked, fail, head_is_android, interactive, md5,
                        need, new_api_key, note, pick_unit, repo_root, run_main, step, valid_api_key,
                        write_private)
-from dotimage import BOARD_TYPE_IDS, KERNEL_61_VERSIONS, DotRelease, build_boot_image, kernel_board, kernel_is_61  # noqa: E402
+from dotimage import (BOARD_NAMES, BOARD_TYPE_IDS, KERNEL_61_VERSIONS, PARTS, PARTS_DONUT, DotRelease,  # noqa: E402
+                      board_from_product, build_boot_image, donut_partition_mismatches, donut_platform,
+                      is_techo5_image, kernel_board, kernel_is_61)
 
 # CABLE is what a backup that came over USB short or wrong usually means: the device reads the same
 # every time, and the copy breaks off part way, with the Dot dropping off USB (techo5#86).
@@ -90,9 +99,6 @@ def readable_name(raw, enc=None):
     return raw.decode(enc, 'replace')
 
 
-PARTS = ['preloader', 'kb', 'dkb', 'lk_a', 'lk_b', 'tee1', 'tee2', 'expdb', 'misc', 'persist', 'boot_a', 'boot_b', 'recovery']
-# The Echo Dot 3 has no recovery partition: kaeru boots swdl as recovery, and TWRP is there.
-PARTS_DONUT = PARTS[:-1] + ['swdl']
 # Where the store is: the cache partition on the Dot 2 boards, userdata on the Dot 3 (boot.sh binds either
 # at /store).
 STORE = '/cache/techo5'
@@ -104,13 +110,17 @@ CONSOLES = (CONSOLE_DOT, CONSOLE_TECHO5)
 # https://github.com/fwartner/home-assistant-wakewords-collection, which ships models with no manifest
 # alongside them — the phrase is supplied here and written into one. Kept in step with TECHO5's own
 # tools/fetch-inputs.py, which bundles the same set into the Show/Spot image.
+# A wpa_supplicant configuration with no network, for a gift install.
+EMPTY_WIFI_CONF = 'ctrl_interface=/run/wpa\nupdate_config=0\n'
+# Empty file the gift install leaves in the state directory (layout.StateDir): first run is pending.
+FIRSTRUN_MARKER = '/data/misc/echolocal/firstrun'
+
 EXTRA_MODELS = {
     'computer': ('en/computer/computer_v2.tflite', 'Computer'),
     'jarvis': ('en/jarvis/jarvis_v2.tflite', 'Jarvis'),
     'hey_friday': ('en/hey_friday/hey_Friday!.tflite', 'Hey Friday'),
     'glados': ('en/glados/glados.tflite', 'GLaDOS'),
     'hal': ('en/hal/hal_v2.tflite', 'HAL'),
-    'terminator': ('en/terminator/Terminator.tflite', 'Terminator'),
     'marvin': ('en/marvin/marvin_v2.tflite', 'Marvin'),
     'home_assistant': ('en/home_assistant/Home_assistant.tflite', 'Home Assistant'),
 }
@@ -142,20 +152,23 @@ MODEL_SHA256 = {
     'hey_friday.tflite': 'eb127d82d884a1ef4167b455ec67682bf362b9de3e232c3f8d544a5e6ab4cb8b',
     'glados.tflite': '7564b95e5deed29cecfd55fd34cac70da5307c0d86108a7f87bfc610c9724dec',
     'hal.tflite': '8ddbdc859eed8fbd648f4b5fe137f82e5e8480c1756fd12257e3ef5645275117',
-    'terminator.tflite': '7feb69397a56a6933d3248ecca3ca6aaca7b6bf2c36f5beb9b63bb3d17647686',
     'marvin.tflite': 'ed91c4d83e28bcc0af1cdebe3ab4f2a4f2d4c9908101ad8476d2e1b9b77f4e0c',
     'home_assistant.tflite': '9f54305884abde30d484f18dbff582ed6e2f1a141b93d6fa5f7feb505a0c94aa',
 }
 
 SLOT_SCRIPT = r'''set -e
+umask 022
 T=$1
 B=$T/busybox
 S=$2
 mkdir -p $S/slots
+chmod 700 $S
+chmod 755 $S/slots
 # A slot a from an earlier install is set aside until the new one has unpacked, then removed.
 rm -rf $S/slots/a.old $S/slots/b.old
 if [ -d $S/slots/a ]; then mv $S/slots/a $S/slots/a.old; fi
 mkdir -p $S/slots/a
+chmod 755 $S/slots/a
 cd $S/slots/a
 $B tar xzf $T/rootfs.tar.gz
 [ -x $S/slots/a/sbin/init ] || { echo "unpacked slot has no /sbin/init"; exit 1; }
@@ -174,11 +187,13 @@ echo "slot a: $(cat $S/slots/a/etc/techo5-release), $(ls $S/slots/a/bin | wc -l)
 '''
 
 
-def is_techo5_image(path):
-    """A boot image TECHO5 built: every one carries techo5.* words in its header's command line."""
-    with open(path, 'rb') as f:
-        head = f.read(576)
-    return head.startswith(b'ANDROID!') and b'techo5' in head[64:576]
+def in_rescue(kv):
+    """The console's answers say the unit is in rescue: no slot booted and five or more unhealthy boots
+    counted. kv is the parsed slot=/tries= lines; a missing or empty tries means not known, so not rescue."""
+    if kv.get('slot', '').strip():
+        return False
+    m = re.search(r'TECHO5-TRIES\s+(\d+)', kv.get('tries', ''))
+    return bool(m) and int(m.group(1)) >= 5
 
 
 def api_port_open(address):
@@ -187,6 +202,143 @@ def api_port_open(address):
             return True
     except OSError:
         return False
+
+
+def node_slug(name):
+    """The unit's mDNS host name for a display name, as the daemon makes it (layout.NodeName in techo5):
+    "Living Room" is living-room."""
+    out, dash = [], False
+    for ch in name.strip().lower():
+        if 'a' <= ch <= 'z' or '0' <= ch <= '9':
+            out.append(ch)
+            dash = False
+        elif out and not dash:
+            out.append('-')
+            dash = True
+    return ''.join(out).rstrip('-')[:63].rstrip('-')
+
+
+def find_on_network(host):
+    """The unit's IPv4 address from its own mDNS name (host.local), the way Home Assistant finds it, or None.
+
+    Asked and listened for here rather than through the system's resolver: Windows drops an mDNS answer
+    from another subnet, which is what a unit on its own network behind an mDNS reflector sends."""
+    return mdns_lookup(host + '.local') or system_lookup(host + '.local')
+
+
+def system_lookup(name):
+    try:
+        for _, _, _, _, sa in socket.getaddrinfo(name, 6053, socket.AF_INET, socket.SOCK_STREAM):
+            return sa[0]
+    except OSError:
+        pass
+    return None
+
+
+def mdns_lookup(name, wait=3.0):
+    """name's A record from whoever answers an mDNS question for it, or None."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError:
+        return None
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, 'SO_REUSEPORT'):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        s.bind(('', 5353))
+        # On the network card the default route uses: left to the system, Windows can send it out of a
+        # virtual adapter (WSL, Hyper-V) that no unit is on.
+        lan = lan_address()
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                     socket.inet_aton('224.0.0.251') + socket.inet_aton(lan or '0.0.0.0'))
+        if lan:
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(lan))
+        s.settimeout(0.3)
+    except OSError:
+        s.close()
+        return None
+    want = name.lower().rstrip('.')
+
+    def question(n, typ):
+        return b''.join(bytes([len(p)]) + p.encode('ascii') for p in n.split('.')) + b'\0' + typ + b'\0\x01'
+    # The name's A record, and the ESPHome service's PTR: the daemon's mDNS answers only for its service,
+    # with its address among the extra records, and not a question for the name alone.
+    query = b'\0\0\0\0\0\x02\0\0\0\0\0\0' + question(want, b'\0\x01') + question('_esphomelib._tcp.local', b'\0\x0c')
+    try:
+        end, asked = time.time() + wait, 0
+        while time.time() < end:
+            if time.time() >= asked + 1:
+                try:
+                    s.sendto(query, ('224.0.0.251', 5353))
+                except OSError:
+                    return None  # no way out for multicast (offline, or only a virtual adapter)
+                asked = time.time()
+            try:
+                data, _ = s.recvfrom(9000)
+            except socket.timeout:
+                continue
+            except OSError:
+                continue
+            ip = a_record(data, want)
+            if ip:
+                return ip
+    finally:
+        s.close()
+    return None
+
+
+def lan_address():
+    """This computer's IPv4 address on the default route, or None. A UDP connect sends nothing."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect(('192.0.2.1', 9))  # TEST-NET-1: only the route is looked up
+            return u.getsockname()[0]
+    except OSError:
+        return None
+
+
+def a_record(msg, want):
+    """The IPv4 address an mDNS message gives for name want, among its answers and extra records, or None."""
+    def name_at(i, depth=0):
+        labels = []
+        while i < len(msg) and depth < 20:
+            n = msg[i]
+            if n == 0:
+                return '.'.join(labels), i + 1
+            if n & 0xC0 == 0xC0:
+                if i + 1 >= len(msg):
+                    break
+                rest, _ = name_at(((n & 0x3F) << 8) | msg[i + 1], depth + 1)
+                return '.'.join(labels + ([rest] if rest else [])), i + 2
+            labels.append(msg[i + 1:i + 1 + n].decode('ascii', 'replace'))
+            i += 1 + n
+        return None, len(msg)
+    try:
+        if len(msg) < 12 or not msg[2] & 0x80:  # a response
+            return None
+        qd, an, ns, ar = (int.from_bytes(msg[k:k + 2], 'big') for k in (4, 6, 8, 10))
+        i = 12
+        for _ in range(qd):
+            _, i = name_at(i)
+            i += 4
+        for _ in range(an + ns + ar):
+            nm, i = name_at(i)
+            if nm is None or i + 10 > len(msg):
+                return None
+            typ = int.from_bytes(msg[i:i + 2], 'big')
+            ln = int.from_bytes(msg[i + 8:i + 10], 'big')
+            i += 10
+            if i + ln > len(msg):
+                return None
+            if typ == 1 and ln == 4 and nm.lower().rstrip('.') == want:
+                return socket.inet_ntoa(msg[i:i + 4])
+            i += ln
+    except (IndexError, ValueError, OSError):
+        return None
+    return None
 
 
 def main():
@@ -205,11 +357,15 @@ def main():
     ap.add_argument('--ssh-key', help='an SSH public key allowed to log in as root once SSH is switched on')
     ap.add_argument('--wifi', '--wifi-ssid', dest='wifi_ssid', help="a Wi-Fi network to join instead of the one Fire OS saved (asks for the passphrase)")
     ap.add_argument('--wifi-passphrase-file', help='a file holding the --wifi passphrase, for running from a script')
+    ap.add_argument('--for-someone-else', action='store_true',
+                    help='a gift install: no Wi-Fi, name or key is asked for or written; the Dot starts its own setup when next powered on')
     ap.add_argument('--dry-run', action='store_true', help='checks, backups, download and boot image; write nothing')
     ap.add_argument('--backups', default=default_dir('TECHO5_BACKUPS', 'backups'))
     ap.add_argument('--work', default=default_dir('TECHO5_WORK', 'build'))
     ap.add_argument('--adb', default='adb')
     a = ap.parse_args()
+    check_gift(a, **{'--name': a.name, '--wifi': a.wifi_ssid, '--wifi-passphrase-file': a.wifi_passphrase_file,
+                     '--key-file': a.key_file, '--ssh-key': a.ssh_key})
     need(a.adb, 'install the Android platform tools (adb)')
     ssh_key = None
     if a.ssh_key:
@@ -234,15 +390,16 @@ def main():
     product = adb.sh('getprop ro.product.device; getprop ro.build.product')
     # The Echo 2nd gen (radar) is a biscuit with a bigger speaker: the same SoC, partitions and boot chain,
     # but its own device trees, so its own Bluetooth kernel (dotimage.KERNEL_ASSETS). The Echo Dot 3rd gen
-    # (donut_puffin) is another SoC (MT8516) with its own daemon and boot scripts.
-    board = ('radar' if 'radar' in product else 'biscuit' if 'biscuit' in product
-             else 'donut' if 'donut' in product else None)
+    # (donut_puffin) is another SoC (MT8516) with its own daemon and boot scripts, and the Echo Input
+    # (cupcake) is that board without a speaker: it installs as the Dot 3 does (dotimage.DONUT_BOARDS).
+    board = board_from_product(product)
     if not board:
-        fail('%s is not an Echo Dot 2nd gen (biscuit), an Echo 2nd gen (radar) or an Echo Dot 3rd gen (donut)' % a.serial)
-    donut = board == 'donut'
+        fail('%s is not an Echo Dot 2nd gen (biscuit), an Echo 2nd gen (radar), an Echo Dot 3rd gen (donut) '
+             'or an Echo Input (cupcake)' % a.serial)
+    donut = donut_platform(board)
     if donut and (a.kernel or a.no_bluetooth_kernel):
-        fail('the Echo Dot 3 always runs its own kernel (Bluetooth comes as modules in its root filesystem); '
-             'leave out --kernel and --no-bluetooth-kernel')
+        fail('the %s always runs its own kernel (Bluetooth comes as modules in its root filesystem); '
+             'leave out --kernel and --no-bluetooth-kernel' % BOARD_NAMES[board])
     if a.linux_61 and board not in KERNEL_61_VERSIONS:
         fail('--linux-61 is for the Echo 2nd gen (radar); %s is %s' % (a.serial, board))
     if a.linux_61 and (a.kernel or a.no_bluetooth_kernel):
@@ -269,6 +426,17 @@ def main():
                     'do [ -e $d/%s ] && { echo $d; break; }; done' % target)
         if not bn:
             fail('no by-name partition links on %s' % a.serial)
+    if donut:
+        # The Dot 3's initramfs and boot script find misc, swdl, the system slots and userdata by number
+        # (dotimage.DONUT_PARTITIONS). Checked on every unit of that platform before anything is written:
+        # on one laid out otherwise, the boot would write its bootloader message into another partition.
+        links = {}
+        for p in ('misc', 'swdl', 'system_a', 'system_b', 'userdata'):
+            links[p] = adb.sh('readlink -f %s/%s 2>/dev/null' % (bn, p))
+        bad = donut_partition_mismatches(links)
+        if bad:
+            fail('%s (%s) has its partitions where the Linux image does not look for them: %s. Nothing was '
+                 'written; please open an issue with this line.' % (a.serial, BOARD_NAMES[board], '; '.join(bad)))
     if twrp:
         # TWRP runs from RAM, so writing the recovery partition under it is safe. userdata and cache are
         # mounted here if TWRP has not already, and the Fire OS release is read off the slot's system.
@@ -279,13 +447,22 @@ def main():
         if 'data' not in mounts or 'cache' not in mounts:
             fail('TWRP could not mount userdata and cache on %s (%s)' % (a.serial, mounts))
         fireos = adb.sh("mkdir -p /tmp/t5sys; mount -t ext4 -o ro %s/system%s /tmp/t5sys 2>/dev/null; "
-                        "sed -n 's/^ro.build.version.name=//p' /tmp/t5sys/system/build.prop 2>/dev/null; umount /tmp/t5sys 2>/dev/null" % (bn, slot))
+                        "sed -n 's/^ro.build.version.name=//p' /tmp/t5sys/system/build.prop /tmp/t5sys/build.prop 2>/dev/null | head -n 1; "
+                        "umount /tmp/t5sys 2>/dev/null" % (bn, slot))
         if not fireos:
             # This TWRP (amonet's radar build) already has the slot's system mounted, at /system_root.
             fireos = adb.sh("sed -n 's/^ro.build.version.name=//p' /system_root/system/build.prop 2>/dev/null")
     else:
         stage = '/data/local/tmp/techo5'
         fireos = adb.sh('getprop ro.build.version.name')
+    # Fire OS 6 keeps build.prop under system/ (system-as-root); Fire OS 5 at the top, read above too.
+    if 'Fire OS 5' in fireos:
+        fail("%s has %s in slot %s, and TECHO5 needs Fire OS 6 there first: install a Fire OS 6 update "
+             "from TWRP into both slots, then run this again (README, \"Coming from Fire OS 5\")"
+             % (a.serial, fireos, slot))
+    if not fireos:
+        fail("could not read the Fire OS version in slot %s of %s; nothing was written. Please open an "
+             "issue with this line" % (slot, a.serial))
     if 'Fire OS 6' not in fireos:
         fail("%s has '%s' in slot %s; this installer is for Fire OS 6" % (a.serial, fireos, slot))
     note('%s, %s, slot %s, %s' % (board, fireos, slot, 'in TWRP' if twrp else 'root adb in Fire OS'))
@@ -295,10 +472,17 @@ def main():
     wifi = adb.sh('sed -n "s/^[ \\t]*ssid=//p" /data/misc/wifi/wpa_supplicant.conf 2>/dev/null | head -1')
     own_wifi = adb.sh('test -s /data/techo5-linux/wifi.conf && echo yes') == 'yes'
     wifi_conf = None
-    if a.wifi_ssid or (not wifi and not own_wifi):
+    if wifi and not own_wifi and not a.wifi_ssid and not a.for_someone_else and interactive():
+        # A unit bought used still has its last owner's network saved in Fire OS, and joining it by
+        # itself would leave the unit on a network that is not here. So it is named and asked about.
+        if input("   Fire OS has the Wi-Fi network %s saved. Join it? [Y/n]: " % wifi).strip().lower() in ('n', 'no'):
+            wifi = ''
+    if a.for_someone_else:
+        note('gift install: no Wi-Fi network is asked for or written; the new owner sets it up')
+    elif a.wifi_ssid or (not wifi and not own_wifi):
         ssid = a.wifi_ssid
         if not ssid:
-            note('%s has no saved Wi-Fi network' % a.serial)
+            note('%s has no saved Wi-Fi network to use' % a.serial)
             if not interactive():
                 fail('%s has no saved Wi-Fi network: pass --wifi (the passphrase is asked for, or read from --wifi-passphrase-file)' % a.serial)
             ssid = ask('Wi-Fi network name')
@@ -313,7 +497,7 @@ def main():
     elif own_wifi:
         note('Wi-Fi network set on the unit before (wifi-set); keeping it')
     else:
-        note('saved Wi-Fi network %s' % wifi)
+        note('saved Wi-Fi network %s (the one Fire OS saved; --wifi joins another)' % wifi)
     ip = None
     if not twrp:
         ip = adb.sh('ifconfig wlan0 2>/dev/null | sed -n "s/.*inet addr:\\([0-9.]*\\).*/\\1/p" | head -1') or adb.sh('getprop dhcp.wlan0.ipaddress') or None
@@ -413,7 +597,9 @@ def main():
     have_key = adb.sh('test -s /data/misc/echolocal/psk && echo yes') == 'yes'
     name, psk, key_file = None, None, None
     shown = None  # the name and key printed at the end, for adding the Dot to Home Assistant
-    if have_name and have_key:
+    if a.for_someone_else:
+        note('gift install: no name or Home Assistant key is asked for or written')
+    elif have_name and have_key:
         # Written by an installer before dot-v1.0.15 on Windows, in the Windows code page rather than
         # UTF-8: Home Assistant could not add the device. Read in that code page, and written again as
         # UTF-8 below, once the key is known to be good.
@@ -437,7 +623,7 @@ def main():
                 note("the name was not saved as UTF-8; it is written again as '%s'" % name)
     else:
         note('%s has no Home Assistant identity yet' % a.serial)
-        name = ask_name(a.name, 'Echo Dot')
+        name = ask_name(a.name, 'Echo Input' if board == 'cupcake' else 'Echo Dot')
         key_file = a.key_file or os.path.join(unit, 'home-assistant.key')
         if os.path.exists(key_file):
             with open(key_file) as f:
@@ -472,6 +658,10 @@ def main():
             else:
                 for ext, out in (('json', js), ('tflite', tf)):
                     download_checked('%s/%s.%s' % (MODELS_REPO, w, ext), out, MODEL_SHA256['%s.%s' % (w, ext)])
+        keep_models = {'%s.%s' % (w, ext) for w in words for ext in ('tflite', 'json')}
+        for stale in os.listdir(models):
+            if stale not in keep_models and stale.endswith(('.tflite', '.json')):
+                os.remove(os.path.join(models, stale))
         note('wake word models: %s' % ', '.join(words))
     else:
         note('%s wake word models already on the unit' % have_models)
@@ -488,27 +678,31 @@ def main():
     if donut and os.path.getsize(image) > 32 * 1024 * 1024:
         fail('the boot image is %d bytes, more than the 32 MB swdl partition holds' % os.path.getsize(image))
     # The image goes into the store first and stays there: to-twrp and back-to-linux.sh use that copy.
-    adb.sh('mkdir -p %s %s' % (stage, store))
+    # TWRP's umask is 0 and adb push preserves world-writable modes unless tightened (#75).
+    adb.sh('umask 022; mkdir -p %s %s; chmod 700 %s%s'
+           % (stage, store, store, '; chmod 700 /data/techo5-store' if donut else '; chmod go-w /cache'))
     adb.push(image, store + '/linux.img')
     adb.push(rel.busybox, stage + '/busybox')
     want = md5(image)
-    got = adb.sh('chmod 755 %s/busybox; dd if=%s/linux.img of=%s/%s bs=1048576 2>/dev/null; sync; %s/busybox head -c %d %s/%s | md5sum'
-                 % (stage, store, bn, target, stage, os.path.getsize(image), bn, target)).split(' ')[0]
+    got = adb.sh('chmod 755 %s/busybox; chmod 644 %s/linux.img; dd if=%s/linux.img of=%s/%s bs=1048576 2>/dev/null; sync; %s/busybox head -c %d %s/%s | md5sum'
+                 % (stage, store, store, bn, target, stage, os.path.getsize(image), bn, target)).split(' ')[0]
     if got != want:
         fail('%s partition reads back %s, wanted %s. The TWRP backup is at %s.' % (target, got, want, recovery))
     note('written and read back, md5 %s' % got)
 
     # ---------------------------------------------------------------------------------------- 6
     step('root filesystem into slot a')
+    note('pushing the root filesystem (about 49 MB): roughly 1 to 3 minutes over USB, with no output until done')
     adb.push(rootfs, stage + '/rootfs.tar.gz')
     script = os.path.join(a.work, 'techo5-dot-slot.sh')
     with open(script, 'w', newline='\n') as f:
         f.write(SLOT_SCRIPT)
     adb.push(script, stage + '/slot.sh')
     os.remove(script)
+    note('unpacking it into slot a: roughly 1 to 2 minutes, with no output until done')
     result = adb.sh('sh %s/slot.sh %s %s 2>&1' % (stage, stage, store))
     if 'slot a: ' not in result:
-        fail('installing the slot failed: %s' % result)
+        fail('installing the slot failed: %s\nNothing else has changed yet; run the installer again to retry this step.' % result)
     note(result)
     # The way back to TWRP without a PC: the unit's own TWRP (its recovery backup, checked in step 2 not to
     # be a Linux image) and the script that undoes it.
@@ -516,6 +710,7 @@ def main():
     if adb.sh('md5sum %s/twrp.img' % store).split(' ')[0] != md5(recovery):
         fail('the TWRP copy on the unit does not match %s' % recovery)
     adb.push(os.path.join(repo_root(), 'tools', 'linux', 'back-to-linux.sh'), store + '/back-to-linux.sh')
+    adb.sh('chmod 644 %s/twrp.img; chmod 755 %s/back-to-linux.sh' % (store, store))
     note('TWRP copy kept on the unit (to-twrp puts it back; %s/back-to-linux.sh returns)' % store)
 
     # SSH keys and Wi-Fi go to userdata, where they outlast slots and updates.
@@ -545,6 +740,16 @@ def main():
         adb.sh('mkdir -p /data/misc/echolocal/models; chmod 700 /data/misc/echolocal')
         push_text(name, '/data/misc/echolocal/name')
         push_text(psk, '/data/misc/echolocal/psk')
+    if a.for_someone_else:
+        # An empty file in the state directory (layout.StateDir): the Dot starts its own setup (first run).
+        adb.sh('mkdir -p /data/misc/echolocal; chmod 700 /data/misc/echolocal')
+        push_text('', FIRSTRUN_MARKER)
+        # Nothing of the giver's stays. techo5-net uses a kept wpa_supplicant.conf as it is, and falls back to
+        # Fire OS's saved network only when there is none, so a configuration with no network goes in.
+        adb.sh('rm -f /data/misc/echolocal/name /data/misc/echolocal/psk /data/techo5-linux/wifi.conf')
+        adb.sh('mkdir -p /data/techo5-linux')
+        push_text(EMPTY_WIFI_CONF, '/data/techo5-linux/wpa_supplicant.conf')
+        note('first-run marker written; the name, key and any saved network are cleared')
     if models:
         adb.sh('mkdir -p /data/misc/echolocal/models')
         for m in sorted(os.listdir(models)):
@@ -554,9 +759,22 @@ def main():
 
     # ---------------------------------------------------------------------------------------- 7
     step('arming the Linux boot and rebooting')
-    adb.sh("printf 'TECHO5-TRIES 0 installed\\n' | dd of=%s/misc bs=512 seek=14 count=1 conv=notrunc 2>/dev/null; "
-           'rm -f %s/rootfs.tar.gz %s/busybox %s/slot.sh; sync' % (bn, stage, stage, stage))
-    adb.reboot('recovery')
+    # No conv=notrunc: some Fire OS builds' dd refuse every conv option ("conv option disabled"), and a
+    # block device is never truncated anyway. That refusal once left a count of 5 from earlier tries in
+    # place, so the first boot went straight to rescue (techo5-dot#19). Read back, so it can't again.
+    # The busybox pushed in step 5 does both the write and the read-back: Fire OS's own toolbox has a head
+    # without -c and a dd that refuses conv= (techo5-dot#19).
+    bb = stage + '/busybox'
+    tries = adb.sh("printf 'TECHO5-TRIES 0 installed\\n' | %s dd of=%s/misc bs=512 seek=14 count=1 2>/dev/null; sync; "
+                   "%s dd if=%s/misc bs=512 skip=14 count=1 2>/dev/null | %s tr -d '\\000' | %s head -n 1" % (bb, bn, bb, bn, bb, bb))
+    if not tries.startswith('TECHO5-TRIES 0'):
+        fail('the boot count in misc could not be reset (it reads %r). Everything else is installed, but the unit '
+             'would stay in rescue on its next boot. It is still in recovery: run the installer again.' % tries)
+    adb.sh('rm -f %s/rootfs.tar.gz %s/busybox %s/slot.sh; sync' % (stage, stage, stage))
+    r = adb.reboot('recovery')
+    if r is not None and r.returncode != 0:
+        fail('adb reboot recovery failed (%s). The install is done; reboot the unit by hand (unplug the power and '
+             'plug it back in), or run the installer again.' % (r.stderr or b'').decode('utf-8', 'replace').strip())
 
     # The unit is found on its USB serial console by its own serial number and asked how the boot went:
     # that works whatever address DHCP hands Linux, and from TWRP, where no address was known at all.
@@ -565,11 +783,13 @@ def main():
     query = ("echo slot=$(cat /run/techo5/slot 2>/dev/null); echo release=$(cat /etc/techo5-release 2>/dev/null); "
              "echo ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\\([0-9.]*\\).*/\\1/p'); echo echod=$(pidof echod); "
              "echo tries=$(dd if=/dev/mmcblk0p8 bs=512 skip=14 count=1 2>/dev/null | tr -d '\\000')")
-    healthy, said, told = False, '', ''
+    healthy, rescue, said, told = False, False, '', ''
     start = time.time()
     deadline, ticked = start + 8 * 60, start
+    seen = False  # whether the console answered at all
     while time.time() < deadline:
         out = console.run(query, 8)
+        seen = seen or bool(out)
         if not out and time.time() - start >= 30:
             # Nothing from the console yet: say so now and then, and why, so the wait never reads as a hang.
             if time.time() - ticked >= 30:
@@ -588,11 +808,35 @@ def main():
                 said = now
             if kv.get('ip'):
                 ip = kv['ip'].strip()
+            if in_rescue(kv):
+                rescue = True
+                break
             # Healthy is the boot's own verdict: echod up for 90 s, and the try count back to 0.
             if 'healthy' in kv.get('tries', ''):
                 healthy = True
                 break
         time.sleep(5)
+    if rescue:
+        print()
+        print('%s is in rescue: no slot booted, and the boot count has reached five (%s).' % (a.serial, kv.get('tries', '').strip()))
+        print('Waiting longer would not help, so the wait stopped here. On the unit USB console, run techo5-retry')
+        print('to clear the count and try the slots again. To see what went wrong, read the boot crumbs with')
+        print('tools/linux/readmisc.sh, which runs ON the Dot, through adb:')
+        print('  adb push tools/linux/readmisc.sh /data/local/tmp/')
+        print('  adb shell sh /data/local/tmp/readmisc.sh')
+        sys.exit(1)
+    # No address from Fire OS or the console (a PC that never sees the console, a unit that had no Wi-Fi
+    # address in Fire OS): look for it by its own name, as Home Assistant would.
+    if not ip and shown and node_slug(shown[0]):
+        host = node_slug(shown[0])
+        note('looking for %s.local on the network' % host)
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            ip = find_on_network(host)
+            if ip:
+                note('found at %s' % ip)
+                break
+            time.sleep(5)
     up = False
     if ip:
         deadline = time.time() + 60
@@ -602,6 +846,8 @@ def main():
             up = api_port_open(ip)
 
     print()
+    if a.for_someone_else:
+        print("This Dot will start its own setup when it is next powered on. Its owner's Home Assistant can add it with nothing typed.\n")
     if shown:
         print("Home Assistant will discover '%s' as an ESPHome device. When it asks for the encryption key, paste:\n\n    %s\n\n(also saved in %s)\n" % (shown + (key_file,)))
     if healthy and up:
@@ -609,10 +855,28 @@ def main():
         print('      SSH: switch it on in Home Assistant, then ssh root@%s (wifi-set, slotctl status, to-twrp)' % ip)
     elif up:
         print('%s answers at %s:6053, but the boot was not confirmed healthy (no console, or not within the wait).' % (a.serial, ip))
+    elif healthy and not ip:
+        print("Done: %s is running TECHO5 Linux and healthy; it isn't on Wi-Fi yet%s." % (
+            a.serial, ', which is right for a gift: its owner gives it a network' if a.for_someone_else else
+            ': hold its mute button for five seconds to give it a network over Bluetooth (Improv)'))
+    elif not seen:
+        # Nothing to go on is not a failure: the console never showed up on this PC, and the unit could not
+        # be found on the network either.
+        print("Rebooted. This PC never saw the unit's USB console%s, so the boot couldn't be checked from here." % (
+            '' if a.for_someone_else else ' and could not find it on the network'))
+        if a.for_someone_else:
+            print("That's expected for a gift with no Wi-Fi. When its owner powers it on, it starts its own setup.")
+        else:
+            print('That alone is not a failure. Give it a few minutes and look for it in Home Assistant (Settings,')
+            print('Devices & services, discovered). If it never shows up, the USB console or readmisc.sh shows why:')
+            print('  adb push tools/linux/readmisc.sh /data/local/tmp/')
+            print('  adb shell sh /data/local/tmp/readmisc.sh')
     else:
         print('Rebooted, but the unit was not confirmed up%s.' % (' (%s:6053 did not answer)' % ip if ip else ''))
         print('After five boots that never become healthy it stays in rescue (techo5-retry tries again). The USB console')
-        print('shows the boot and the crumbs (tools/linux/readmisc.sh).')
+        print('shows the boot and the crumbs. readmisc.sh runs ON the Dot, through adb (unit in TWRP or Fire OS):')
+        print('  adb push tools/linux/readmisc.sh /data/local/tmp/')
+        print('  adb shell sh /data/local/tmp/readmisc.sh')
         sys.exit(1)
 
 

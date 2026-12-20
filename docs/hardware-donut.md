@@ -5,6 +5,9 @@ chip, four microphones instead of seven, and a 64-bit kernel. TECHO5 runs on it 
 tooling, slot scheme and installer as the Dot 2, and its own build of the daemon (`-tags dot,donut`).
 Everything here was read off one unit on Fire OS 6574.1.
 
+The Echo Input (`cupcake`) is this board without a speaker, and runs the same image:
+[hardware-cupcake.md](hardware-cupcake.md) says what differs.
+
 ## Identity
 
 | Item | Value |
@@ -82,11 +85,16 @@ and Fire OS's own 2.6 send 0 and join. TECHO5 ships Alpine's 2.11 with that one 
   in or out.
 - **Microphones:** TDM capture, four channels; the echo reference is the DL1 loopback, which follows
   either format.
+- **Speaker tuning:** Fire OS's own chain for the Dot 3 (#73): a user EQ (`UserEQ.cfg`), six 2048-tap
+  FIR filters by volume (`EQ_50.cfg` to `EQ_100.cfg`), then the multiband compressor and limiters
+  (`MBCL.cfg`), with the music volume table from `AFE.cfg` in front. `boot.sh` adopts
+  `/vendor/etc/audio-algorithms` once from Fire OS's system partition into the store, and echod's
+  `lib/asp` runs it as `asp.Donut`. The Echo Input's line out plays untuned.
 
 ## Bluetooth
 
 `btmtksdio.ko` (Amazon's) gives a raw H4 device, `/dev/stpbt`. The stock kernel has no Bluetooth stack
-at all, so TECHO5 builds one as modules for it: `bluetooth.ko`, `hci_vhci.ko` and `cmac.ko`
+at all, so TECHO5 builds one as modules for it: `bluetooth.ko`, `hci_vhci.ko`, `rfcomm.ko` (the Echo Wall Clock's link) and `cmac.ko`
 (`tools/linux/build-bt-modules.sh`). The kernel checks only a module's version string, so modules built
 from source of the same version load into it.
 
@@ -119,6 +127,13 @@ On one unit, from Fire OS 6574.1 through `tools/install-dot.py`:
 - Bluetooth audio from a phone, with the pairing kept across a reboot
 - an update into the spare slot, committed once healthy
 - an update to dot-v1.0.31, the first release with the Dot 3, from Home Assistant's update card
+
+On a second unit, from Fire OS 6.5.5.5 (`NS6555/4301`, kernel `4.4.22+` built Nov 2022) through
+`tools/install-dot.py` from release dot-v1.0.42, unlocked with kamakiri-donut v1.0.0 from Windows (UsbDk):
+- the boot reported healthy, with the unit's own kernel; the release's Bluetooth modules have the same
+  vermagic (`4.4.22+ SMP preempt mod_unload aarch64`) and load
+- Wi-Fi, after `tools/set-wifi.py` moved it off the network Fire OS had saved, which was gone
+- Bluetooth pairing mode from the action button, the Dot seen by a phone
 
 Not yet: the rescue environment after five failed boots, `update-boot.py`, installing on a unit with no saved Wi-Fi
 network, and a check that the firewall rules load on the stock kernel.

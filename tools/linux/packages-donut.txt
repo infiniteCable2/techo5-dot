@@ -1,0 +1,9 @@
+# Packages only the Echo Dot 3rd gen's and the Echo Input's root filesystem carries (--board donut), in
+# apks-donut-dot/. The other boards' images leave them out.
+#
+# hostapd: the sign-in hotspot's access point (TECHO5's echod feature/portal), on the ap0 the MT7668's driver
+# keeps beside wlan0. Alpine v3.24's, which uses only libraries already in the image (libnl3 and libssl3 from
+# packages-rescue.txt). About 1.15 MB installed, 0.61 MB packed. No iw, which the daemon does without on these
+# boards (their ap0 is there from the start). The Dot 2 needs no hostapd: its access point is the
+# wpa_supplicant already in the image, on p2p0. dnsmasq is in packages-hotspot.txt.
+hostapd-2.11-r4.apk

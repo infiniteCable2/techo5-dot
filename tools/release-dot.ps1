@@ -15,10 +15,33 @@
     techo5-dot-kernel-61-radar.zImage-dtb  the Echo 2nd gen's Linux 6.1 kernel, LibreEcho's with our
                                       config (tools/linux/build-kernel-61.sh; GPL-2.0), taken only when
                                       asked for (install-dot.py / update-boot.py --linux-61)
-    echod-arm-donut                   the Echo Dot 3rd gen's daemon (-tags dot,donut)
+    techo5-dot-kernel-61-radar-source.tar.xz  its complete source: LibreEcho-Linux at the pinned commit,
+                                      the fragment and the script (build-kernel-61.sh --source-tarball)
+    echod-arm-donut                   the Echo Dot 3rd gen's daemon (-tags dot,donut), which the Echo
+                                      Input (cupcake) runs too
     techo5-donut-rootfs-<version>.tar.gz  its root filesystem (build-dot-rootfs.py --board donut), with
                                       the Bluetooth stack its stock kernel lacks as modules (GPL-2.0)
     techo5-donut-bt-modules-source.tar.xz  the complete source of those modules (build-bt-modules.sh)
+    echod-arm-cannoli                 the Echo Dot 5th gen's daemon (-tags dot,cannoli)
+    techo5-cannoli-rootfs-<version>.tar.gz  its root filesystem (build-dot-rootfs.py --board cannoli), with
+                                      the Bluetooth stack for its stock 5.4.86 kernel as modules (GPL-2.0)
+    techo5-cannoli-bt-modules-source.tar.xz  the complete source of those modules (build-cannoli-bt-modules.sh)
+    echod-arm-brownie                 the Echo Dot 4th gen's daemon (-tags dot,cannoli,brownie)
+    techo5-brownie-rootfs-<version>.tar.gz  its root filesystem (build-dot-rootfs.py --board brownie),
+                                      without a Bluetooth stack yet (its Wi-Fi/Bluetooth driver and
+                                      firmware stay on each unit)
+    techo5-cannoli-files-<version>.pack and .idx.gz, techo5-brownie-files-<version>.pack and .idx.gz
+                                      the Echo Dot 5th and 4th gen root filesystems again as per-file packs
+                                      and their indexes (TECHO5 cmd/mkpack), so a unit fetches only the
+                                      files that changed; the manifest names them with the tarballs
+    echod-arm64-churro                the Echo Pop 1st gen's daemon (-tags dot,cannoli,churro, arm64)
+    techo5-churro-rootfs-<version>.tar.gz  its root filesystem (build-dot-rootfs.py --board churro, from
+                                      the aarch64 inputs fetch-churro-inputs.py fetches)
+    boot-churro-techo5.fit            the Echo Pop's Linux 6.18 kernel and init-churro ramdisk for boot_b,
+                                      built from tools/linux/mt8519/kernel in TECHO5 (GPL-2.0)
+    boot-churro-flash.fit             its read-only verification kernel, which install-churro.py boots
+                                      from RAM before it writes anything (GPL-2.0)
+    linux-6.18.56-techo5-mt8519-source.tar.xz  the complete source of both kernels
     techo5-dot-rescue-apks.tar        the packages the rescue initramfs is built from
     manifest.json                     versions, URLs, sizes and sha256 of all of those (cmd/mkmanifest)
     manifest.json.sig                 the release key's ed25519 signature over manifest.json
@@ -40,6 +63,10 @@ param(
     [string]$Techo5 = $(if ($env:TECHO5) { $env:TECHO5 } else { Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'techo5' }),
     # The release signing key (ed25519 seed, base64); only the maintainer has it: $env:TECHO5_SIGN_KEY.
     [string]$SignKey = $env:TECHO5_SIGN_KEY,
+    # How long units believe the signed manifest (mkmanifest -expires; a Go duration). A Dot release
+    # older than this stops being offered until it is signed again, so an old manifest served again
+    # cannot offer a release since replaced.
+    [string]$ManifestExpires = '4320h',
     # The Dot's Bluetooth kernel (tools/linux/build-kernel.sh -o build/kernel), published with the release.
     [string]$Kernel = $(if ($env:TECHO5_DOT_KERNEL) { $env:TECHO5_DOT_KERNEL } else { Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'kernel') 'zImage-dtb' }),
     # The Echo 2nd gen's (radar) Bluetooth kernel (tools/linux/build-kernel.sh --board radar).
@@ -50,6 +77,8 @@ param(
     [string]$KernelSha256 = '',
     [string]$KernelRadarSha256 = '',
     [string]$KernelRadar61Sha256 = '',
+    # Its complete source (tools/linux/build-kernel-61.sh --source-tarball), shipped beside it (GPL-2.0).
+    [string]$KernelRadar61Source = (Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'kernel-61') 'techo5-dot-kernel-61-radar-source.tar.xz'),
     # bluez-alsa with its crash fix (tools/linux/build-bluealsa.sh -o build/bluealsa).
     [string]$Bluealsa = $(if ($env:TECHO5_BLUEALSA) { $env:TECHO5_BLUEALSA } else { Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'bluealsa') 'bluealsa' }),
     # The Echo Dot 3's wpa_supplicant (tools/linux/build-wpa-supplicant.sh -> build/wpa_supplicant).
@@ -58,8 +87,14 @@ param(
     # copied to build/bt-modules and build/techo5-donut-bt-modules-source.tar.xz).
     [string]$BtModules = (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'bt-modules'),
     [string]$BtModulesSource = (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'techo5-donut-bt-modules-source.tar.xz'),
+    # The Echo Dot 5's Bluetooth modules and their source (tools/linux/build-cannoli-bt-modules.sh --source-tarball,
+    # copied to build/cannoli-bt-modules and build/techo5-cannoli-bt-modules-source.tar.xz).
+    [string]$CannoliBtModules = (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'cannoli-bt-modules'),
+    [string]$CannoliBtModulesSource = (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'techo5-cannoli-bt-modules-source.tar.xz'),
     # The build inputs (docs/building.md): $env:TECHO5_INPUTS, else inputs/ in this repository.
     [string]$Inputs = $(if ($env:TECHO5_INPUTS) { $env:TECHO5_INPUTS } else { Join-Path (Join-Path $PSScriptRoot '..') 'inputs' }),
+    # Android NDK for building pryon_stream (TECHO5 tools/vendorwake/build.sh): $env:NDK, $env:ANDROID_NDK_HOME, or ~/Android/Sdk/ndk/28.2.13676358.
+    [string]$Ndk = $(if ($env:NDK) { $env:NDK } elseif ($env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME } else { Join-Path (Join-Path (Join-Path (Join-Path $HOME 'Android') 'Sdk') 'ndk') '28.2.13676358' }),
     [string]$Go = 'go',
     [switch]$Prerelease,
     # The echod-arm-dot TECHO5's "Build release binaries" GitHub Actions workflow built for this release
@@ -69,12 +104,35 @@ param(
     # branch or by hand is stamped with another version, and Home Assistant would then offer the
     # update forever after it was installed.
     [string]$PrebuiltArmDot = '',
-    # The same for the Echo Dot 3's echod-arm-donut, from the same CI run.
+    # The same for the Echo Dot 3's echod-arm-donut, Echo Dot 5's echod-arm-cannoli and Echo Dot 4's
+    # echod-arm-brownie, from the same CI run.
     [string]$PrebuiltArmDonut = '',
+    [string]$PrebuiltArmCannoli = '',
+    [string]$PrebuiltArmBrownie = '',
+    # The Echo Pop 1st gen's echod-arm64-churro (arm64), from the same CI run.
+    [string]$PrebuiltArm64Churro = '',
+    # The Echo Pop's aarch64 inputs (tools/linux/fetch-churro-inputs.py): Alpine, packages, MT7663 firmware,
+    # wake word models. Never the armv7 Dots' -Inputs.
+    [string]$InputsChurro = (Join-Path (Join-Path $PSScriptRoot '..') 'inputs-churro'),
+    # The Echo Pop's two kernels and their complete source, built by TECHO5's tools/linux/mt8519/kernel
+    # (build.sh, BOARD=churro), and the sha256 each must have (from that build's SHA256SUMS): a stale or
+    # swapped kernel is refused rather than shipped.
+    [string]$ChurroBootFit = (Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'kernel-churro') 'boot-churro-techo5.fit'),
+    [string]$ChurroFlashFit = (Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'kernel-churro') 'boot-churro-flash.fit'),
+    [string]$ChurroKernelSource = (Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') 'build') 'kernel-churro') 'linux-6.18.56-techo5-mt8519-source.tar.xz'),
+    [string]$ChurroBootFitSha256 = '',
+    [string]$ChurroFlashFitSha256 = '',
+    # The sources of the programs the root filesystems carry built from others' sources (Shairport Sync,
+    # nqptp, librespot; NOTICE), from TECHO5's tools/linux/third-party-sources.sh: their licenses want the
+    # source beside the binaries. Published as techo5-third-party-sources.tar.gz.
+    [string]$ThirdPartySources = '',
     # Build and sign everything into bin\release\<version>, publish nothing.
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
+if (-not $DryRun -and (-not $ThirdPartySources -or -not (Test-Path $ThirdPartySources))) {
+    throw "no -ThirdPartySources archive: build it with TECHO5's tools/linux/third-party-sources.sh"
+}
 $repo = 'HuskerMinion/techo5-dot'
 # The tag says which device a release is for; the version says which build it is. They are not the same
 # string and must not be swapped: the tag names the release (and the CI tag the binary was attested
@@ -90,6 +148,25 @@ if (-not $SignKey -or -not (Test-Path $SignKey)) { throw "no release signing key
 if (-not (Test-Path $Kernel)) { throw "no Bluetooth kernel at ${Kernel}: build it (tools/linux/build-kernel.sh -o build/kernel) or pass -Kernel" }
 if (-not (Test-Path $KernelRadar)) { throw "no radar Bluetooth kernel at ${KernelRadar}: build it (tools/linux/build-kernel.sh --board radar) or pass -KernelRadar" }
 if (-not (Test-Path $KernelRadar61)) { throw "no radar Linux 6.1 kernel at ${KernelRadar61}: build it (tools/linux/build-kernel-61.sh) or pass -KernelRadar61" }
+# The 6.1 kernel is GPL-2.0 (LibreEcho-Linux): it ships only with its complete source beside it.
+if (-not (Test-Path $KernelRadar61Source)) { throw "no radar Linux 6.1 kernel source at ${KernelRadar61Source}: build-kernel-61.sh --source-tarball writes it, or pass -KernelRadar61Source" }
+# The Echo Pop's kernels: each a FIT (a flattened device tree, magic d00dfeed), the two different, each the
+# sha256 its build logged (required: the boot one is what every Pop runs), and GPL-2.0, so only with their
+# complete source beside them.
+foreach ($k in @(
+        @{ Name = '-ChurroBootFit'; Path = $ChurroBootFit; Want = $ChurroBootFitSha256 },
+        @{ Name = '-ChurroFlashFit'; Path = $ChurroFlashFit; Want = $ChurroFlashFitSha256 })) {
+    if (-not (Test-Path -LiteralPath $k.Path -PathType Leaf)) { throw "no Echo Pop kernel at $($k.Path): build it (TECHO5 tools/linux/mt8519/kernel/build.sh) or pass $($k.Name)" }
+    if (-not $k.Want) { throw "$($k.Name)Sha256 is required: the sha256 from the kernel build's SHA256SUMS" }
+    $fs = [IO.File]::OpenRead($k.Path)
+    try { $magic = New-Object byte[] 4; [void]$fs.Read($magic, 0, 4) } finally { $fs.Dispose() }
+    if (($magic | ForEach-Object { $_.ToString('x2') }) -join '' -ne 'd00dfeed') { throw "$($k.Name) $($k.Path) is not a FIT image" }
+    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $k.Path).Hash.ToLower()
+    if ($h -ne $k.Want.ToLower()) { throw "$($k.Name) $($k.Path) has sha256 $h, not $($k.Want)" }
+}
+if ($ChurroBootFitSha256.ToLower() -eq $ChurroFlashFitSha256.ToLower()) { throw "-ChurroBootFit and -ChurroFlashFit are the same file: each is its own kernel" }
+if (-not (Test-Path -LiteralPath $ChurroKernelSource -PathType Leaf)) { throw "no Echo Pop kernel source at ${ChurroKernelSource}: the kernel build writes it beside the FITs, or pass -ChurroKernelSource" }
+if (-not (Test-Path (Join-Path $InputsChurro 'busybox.static'))) { throw "no Echo Pop inputs at ${InputsChurro}: fetch them (tools/linux/fetch-churro-inputs.py) or pass -InputsChurro" }
 # A kernel on the wrong board comes up on the other board's device trees, if at all, and leaves no rescue
 # to reach, so each kernel is proved to be its board's before anything is built: the two must differ,
 # and each must carry its own board's config (CONFIG_ARCH_MTK_PROJECT, read by tools/dotimage.py).
@@ -109,19 +186,52 @@ foreach ($k in @(
     if (-not $board) { throw "$($k.Name) $($k.Path) carries no kernel config (CONFIG_IKCONFIG) to tell its board by" }
     if ($board -ne $k.Board) { throw "$($k.Name) $($k.Path) was built for $board, not $($k.Board)" }
 }
+# Amazon's wake engine runs in a seccomp sandbox (vendorwake-exec), and fails closed without it (#866): a
+# 6.1 kernel left over from before kernel-61-radar.fragment turned it on would ship with no error.
+foreach ($opt in 'CONFIG_SECCOMP', 'CONFIG_SECCOMP_FILTER') {
+    $v = (& $py (Join-Path (Join-Path $root 'tools') 'dotimage.py') config $KernelRadar61 $opt) -join ''
+    if ($LASTEXITCODE -ne 0 -or $v -ne 'y') { throw "-KernelRadar61 $KernelRadar61 has no $opt=y: rebuild it with tools/linux/build-kernel-61.sh" }
+}
 if (-not (Test-Path (Join-Path $Techo5 'echod'))) { throw "no TECHO5 checkout at ${Techo5}: set TECHO5 or pass -Techo5" }
 if (-not (Test-Path $WpaSupplicant)) { throw "no Echo Dot 3 wpa_supplicant at ${WpaSupplicant}: build it (tools/linux/build-wpa-supplicant.sh) or pass -WpaSupplicant" }
-foreach ($m in 'cmac', 'bluetooth', 'hci_vhci') {
+foreach ($m in 'cmac', 'bluetooth', 'hci_vhci', 'rfcomm') {
     if (-not (Test-Path (Join-Path $BtModules "$m.ko"))) { throw "no $m.ko in ${BtModules}: build them (tools/linux/build-bt-modules.sh) or pass -BtModules" }
 }
 # The modules are GPL-2.0: they ship only with their complete source beside them.
 if (-not (Test-Path $BtModulesSource)) { throw "no module source at ${BtModulesSource}: build-bt-modules.sh --source-tarball writes it" }
+$cannoliOrder = Join-Path $CannoliBtModules 'load-order'
+if (-not (Test-Path $cannoliOrder)) { throw "no load-order in ${CannoliBtModules}: build them (tools/linux/build-cannoli-bt-modules.sh) or pass -CannoliBtModules" }
+foreach ($m in (Get-Content $cannoliOrder | Where-Object { $_.Trim() })) {
+    if (-not (Test-Path (Join-Path $CannoliBtModules "$($m.Trim()).ko"))) { throw "no $($m.Trim()).ko in ${CannoliBtModules}: build them (tools/linux/build-cannoli-bt-modules.sh) or pass -CannoliBtModules" }
+}
+if (-not (Test-Path $CannoliBtModulesSource)) { throw "no Echo Dot 5 module source at ${CannoliBtModulesSource}: build-cannoli-bt-modules.sh --source-tarball writes it" }
 
-$branch = (git -C $Techo5 branch --show-current).Trim()
-if ($branch -notin 'main', 'dot/mic-average') { throw "$Techo5 is on '$branch', not main or dot/mic-average" }
-if (git -C $Techo5 status --porcelain -- echod cmd) { throw "$Techo5 has uncommitted daemon changes; commit them first" }
+$branch = "$(git -C $Techo5 branch --show-current)".Trim()  # empty, not null, when detached
+# A detached checkout is fine only at this release's tag (rebuilding a release that main has moved past).
+$atTag = (-not $branch) -and ((git -C $Techo5 rev-list -n 1 "refs/tags/$tag" 2>$null) -eq (git -C $Techo5 rev-parse HEAD))
+if (-not $atTag -and $branch -notin 'main', 'dot/mic-average') { throw "$Techo5 is on '$branch', not main, dot/mic-average or tag $tag" }
+if (git -C $Techo5 status --porcelain -- echod cmd tools/vendorwake) { throw "$Techo5 has uncommitted daemon or vendor-wake helper changes; commit them first" }
 if (git -C $root status --porcelain -- tools) { throw "this repository has uncommitted tool changes; commit them first" }
 $commit = (git -C $Techo5 rev-parse --short HEAD).Trim()
+# The vendor-wake launcher and helper are built from this checkout, so with CI's daemons they must be
+# the tag's commit: the two share the helper protocol and the sandbox config.
+# Which board a prebuilt daemon is for: `gh attestation verify` only proves the file is one of the files CI
+# attested for the tag, and every board's daemon is, so a Dot 5 daemon passed as the Dot 4's would pass it.
+# CI's SHA256SUMS (downloaded beside the daemons from the same run) names each one: the file must be the
+# one under its own name.
+function Assert-PrebuiltIs([string]$Path, [string]$Name) {
+    $sums = Join-Path (Split-Path -Parent $Path) 'SHA256SUMS'
+    if (-not (Test-Path -LiteralPath $sums -PathType Leaf)) { throw "no SHA256SUMS beside ${Path}: download it from the same CI run" }
+    $line = Get-Content -LiteralPath $sums | Where-Object { $_ -match "^([0-9a-f]{64}) [ *]$([regex]::Escape($Name))$" } | Select-Object -First 1
+    if (-not $line) { throw "$sums has no line for $Name" }
+    $want = ($line -split '\s+')[0]
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    if ($got -ne $want) { throw "$Path is not CI's $Name (sha256 $got, SHA256SUMS says $want)" }
+}
+if ($PrebuiltArmDot -or $PrebuiltArmDonut -or $PrebuiltArmCannoli -or $PrebuiltArmBrownie -or $PrebuiltArm64Churro) {
+    $tagCommit = (git -C $Techo5 rev-list -n 1 "refs/tags/$tag" 2>$null)
+    if (-not $tagCommit -or $tagCommit.Trim() -ne (git -C $Techo5 rev-parse HEAD).Trim()) { throw "$Techo5 HEAD is not tag ${tag}: check out the tag so the vendor-wake helpers match CI's daemons" }
+}
 $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $pkg = 'github.com/HuskerMinion/techo5/echod/internal/layout'
 $ldflags = "-s -w -X '$pkg.Version=$Version' -X '$pkg.GitCommit=$commit' -X '$pkg.BuildDate=$date'"
@@ -131,6 +241,7 @@ if ($PrebuiltArmDot) {
     if (-not (Test-Path -LiteralPath $PrebuiltArmDot -PathType Leaf)) { throw "prebuilt binary not found: $PrebuiltArmDot" }
     & gh attestation verify $PrebuiltArmDot --repo HuskerMinion/techo5 --source-ref "refs/tags/$tag" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "$PrebuiltArmDot is not attested as built by CI from tag $tag" }
+    Assert-PrebuiltIs $PrebuiltArmDot 'echod-arm-dot'
     Copy-Item $PrebuiltArmDot (Join-Path $out 'echod-arm-dot') -Force
 } else {
     Write-Host "== building echod-arm-dot $Version (TECHO5 $commit)"
@@ -149,6 +260,7 @@ if ($PrebuiltArmDonut) {
     if (-not (Test-Path -LiteralPath $PrebuiltArmDonut -PathType Leaf)) { throw "prebuilt binary not found: $PrebuiltArmDonut" }
     & gh attestation verify $PrebuiltArmDonut --repo HuskerMinion/techo5 --source-ref "refs/tags/$tag" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "$PrebuiltArmDonut is not attested as built by CI from tag $tag" }
+    Assert-PrebuiltIs $PrebuiltArmDonut 'echod-arm-donut'
     Copy-Item $PrebuiltArmDonut (Join-Path $out 'echod-arm-donut') -Force
 } else {
     Write-Host "== building echod-arm-donut $Version (TECHO5 $commit)"
@@ -162,23 +274,159 @@ if ($PrebuiltArmDonut) {
         $env:GOOS = $null; $env:GOARCH = $null; $env:GOARM = $null; $env:CGO_ENABLED = $null
     }
 }
+if ($PrebuiltArmCannoli) {
+    Write-Host "== using prebuilt echod-arm-cannoli (CI, tag $tag)"
+    if (-not (Test-Path -LiteralPath $PrebuiltArmCannoli -PathType Leaf)) { throw "prebuilt binary not found: $PrebuiltArmCannoli" }
+    & gh attestation verify $PrebuiltArmCannoli --repo HuskerMinion/techo5 --source-ref "refs/tags/$tag" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$PrebuiltArmCannoli is not attested as built by CI from tag $tag" }
+    Assert-PrebuiltIs $PrebuiltArmCannoli 'echod-arm-cannoli'
+    Copy-Item $PrebuiltArmCannoli (Join-Path $out 'echod-arm-cannoli') -Force
+} else {
+    Write-Host "== building echod-arm-cannoli $Version (TECHO5 $commit)"
+    $env:GOOS = 'linux'; $env:GOARCH = 'arm'; $env:GOARM = '7'; $env:CGO_ENABLED = '0'
+    try {
+        Push-Location (Join-Path $Techo5 'echod')
+        & $Go build -tags dot,cannoli -trimpath -ldflags $ldflags -o (Join-Path $out 'echod-arm-cannoli') ./cmd/echod
+        if ($LASTEXITCODE -ne 0) { throw 'daemon build failed' }
+        Pop-Location
+    } finally {
+        $env:GOOS = $null; $env:GOARCH = $null; $env:GOARM = $null; $env:CGO_ENABLED = $null
+    }
+}
+if ($PrebuiltArmBrownie) {
+    Write-Host "== using prebuilt echod-arm-brownie (CI, tag $tag)"
+    if (-not (Test-Path -LiteralPath $PrebuiltArmBrownie -PathType Leaf)) { throw "prebuilt binary not found: $PrebuiltArmBrownie" }
+    & gh attestation verify $PrebuiltArmBrownie --repo HuskerMinion/techo5 --source-ref "refs/tags/$tag" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$PrebuiltArmBrownie is not attested as built by CI from tag $tag" }
+    Assert-PrebuiltIs $PrebuiltArmBrownie 'echod-arm-brownie'
+    Copy-Item $PrebuiltArmBrownie (Join-Path $out 'echod-arm-brownie') -Force
+} else {
+    Write-Host "== building echod-arm-brownie $Version (TECHO5 $commit)"
+    $env:GOOS = 'linux'; $env:GOARCH = 'arm'; $env:GOARM = '7'; $env:CGO_ENABLED = '0'
+    try {
+        Push-Location (Join-Path $Techo5 'echod')
+        & $Go build -tags dot,cannoli,brownie -trimpath -ldflags $ldflags -o (Join-Path $out 'echod-arm-brownie') ./cmd/echod
+        if ($LASTEXITCODE -ne 0) { throw 'daemon build failed' }
+        Pop-Location
+    } finally {
+        $env:GOOS = $null; $env:GOARCH = $null; $env:GOARM = $null; $env:CGO_ENABLED = $null
+    }
+}
+if ($PrebuiltArm64Churro) {
+    Write-Host "== using prebuilt echod-arm64-churro (CI, tag $tag)"
+    if (-not (Test-Path -LiteralPath $PrebuiltArm64Churro -PathType Leaf)) { throw "prebuilt binary not found: $PrebuiltArm64Churro" }
+    & gh attestation verify $PrebuiltArm64Churro --repo HuskerMinion/techo5 --source-ref "refs/tags/$tag" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$PrebuiltArm64Churro is not attested as built by CI from tag $tag" }
+    Assert-PrebuiltIs $PrebuiltArm64Churro 'echod-arm64-churro'
+    Copy-Item $PrebuiltArm64Churro (Join-Path $out 'echod-arm64-churro') -Force
+} else {
+    Write-Host "== building echod-arm64-churro $Version (TECHO5 $commit)"
+    $env:GOOS = 'linux'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
+    try {
+        Push-Location (Join-Path $Techo5 'echod')
+        & $Go build -tags dot,cannoli,churro -trimpath -ldflags $ldflags -o (Join-Path $out 'echod-arm64-churro') ./cmd/echod
+        if ($LASTEXITCODE -ne 0) { throw 'daemon build failed' }
+        Pop-Location
+    } finally {
+        $env:GOOS = $null; $env:GOARCH = $null; $env:CGO_ENABLED = $null
+    }
+}
 $env:GOOS = 'linux'; $env:GOARCH = 'arm'; $env:GOARM = '7'; $env:CGO_ENABLED = '0'
 try {
-    Push-Location $Techo5
-    & $Go build -trimpath -ldflags '-s -w' -o (Join-Path (Join-Path $root 'bin') 'btbridge') ./cmd/btbridge
+    # btbridge on its own, for the Echo Dot 5th gen's rescue Bluetooth payload: build-cannoli-bt-payload.py and
+    # install-cannoli.py read build/btbridge/btbridge, not bin/. The root filesystems run the one inside echod
+    # (echod/cmd/internal/multicall), through a hard link.
+    $btDir = Join-Path (Join-Path $root 'build') 'btbridge'
+    New-Item -ItemType Directory -Force -Path $btDir | Out-Null
+    Push-Location (Join-Path $Techo5 'echod')
+    & $Go build -trimpath -ldflags '-s -w' -o (Join-Path $btDir 'btbridge') ./cmd/btbridge
     if ($LASTEXITCODE -ne 0) { throw 'btbridge build failed' }
     Pop-Location
     Push-Location $root
     & $Go build -trimpath -ldflags '-s -w' -o (Join-Path (Join-Path $root 'bin') 'wmtup') ./cmd/wmtup
     if ($LASTEXITCODE -ne 0) { throw 'wmtup build failed' }
+    # For install-cannoli.py from TWRP and cannoli-boot-default.py; the Echo Dot 5th gen's root filesystem runs
+    # the one inside echod.
+    & $Go build -trimpath -ldflags '-s -w' -o (Join-Path (Join-Path $root 'bin') 'ubiblock') ./cmd/ubiblock
+    if ($LASTEXITCODE -ne 0) { throw 'ubiblock build failed' }
     Pop-Location
 } finally {
     $env:GOOS = $null; $env:GOARCH = $null; $env:GOARM = $null; $env:CGO_ENABLED = $null
 }
 
+Write-Host "== building vendor-wake helpers (TECHO5 $commit)"
+$vwDir = Join-Path (Join-Path $Techo5 'tools') 'vendorwake'
+$vwBuild = Join-Path $vwDir 'build.sh'
+$vwOut = Join-Path $vwDir 'out'
+$pryonOut = Join-Path (Join-Path $root 'bin') 'pryon_stream'
+$vwExecOut = Join-Path (Join-Path $root 'bin') 'vendorwake-exec'
+if (-not (Test-Path (Join-Path $vwDir 'pryon_stream.c'))) {
+    throw "no vendor-wake helper source at ${vwDir}: update the TECHO5 checkout"
+}
+if ($IsLinux) {
+    $prevNdk = $env:NDK
+    $env:NDK = $Ndk
+    try {
+        & bash $vwBuild
+        if ($LASTEXITCODE -ne 0) { throw "vendor-wake helper build failed (Android NDK is required; set NDK or pass -Ndk)" }
+    } finally {
+        $env:NDK = $prevNdk
+    }
+    Copy-Item (Join-Path $vwOut 'pryon_stream') $pryonOut -Force
+    Copy-Item (Join-Path $vwOut 'vendorwake-exec') $vwExecOut -Force
+    foreach ($f in 'vendorwake.wasm.gz', 'wasm_exec.js') { Copy-Item (Join-Path $vwOut $f) (Join-Path (Join-Path $root 'bin') $f) -Force }
+} else {
+    $hostTag = if ($IsMacOS) { 'darwin-x86_64' } else { 'windows-x86_64' }
+    $toolchain = Join-Path (Join-Path (Join-Path (Join-Path $Ndk 'toolchains') 'llvm') 'prebuilt') (Join-Path $hostTag 'bin')
+    $cc = Join-Path $toolchain $(if ($IsMacOS) { 'armv7a-linux-androideabi21-clang' } else { 'armv7a-linux-androideabi21-clang.cmd' })
+    $strip = Join-Path $toolchain $(if ($IsMacOS) { 'llvm-strip' } else { 'llvm-strip.exe' })
+    if (-not (Test-Path $cc)) {
+        throw "Android NDK clang not found at ${cc} (set NDK or pass -Ndk; vendor-wake helpers are required)"
+    }
+    if (-not (Test-Path $strip)) {
+        throw "Android NDK llvm-strip not found at ${strip} (set NDK or pass -Ndk)"
+    }
+    New-Item -ItemType Directory -Force $vwOut | Out-Null
+    $pryonBuilt = Join-Path $vwOut 'pryon_stream'
+    $execBuilt = Join-Path $vwOut 'vendorwake-exec'
+    & $cc -Wall -Wextra -O2 -fPIE -pie -o $pryonBuilt (Join-Path $vwDir 'pryon_stream.c') -ldl
+    if ($LASTEXITCODE -ne 0) { throw 'pryon_stream build failed' }
+    & $strip --strip-all $pryonBuilt
+    if ($LASTEXITCODE -ne 0) { throw 'pryon_stream strip failed' }
+    $env:GOOS = 'linux'; $env:GOARCH = 'arm'; $env:GOARM = '7'; $env:CGO_ENABLED = '0'
+    try {
+        Push-Location (Join-Path $Techo5 'echod')
+        & $Go build -trimpath -ldflags '-s -w' -o $execBuilt ./cmd/vendorwake-exec
+        if ($LASTEXITCODE -ne 0) { throw 'vendorwake-exec build failed' }
+        Pop-Location
+    } finally {
+        $env:GOOS = $null; $env:GOARCH = $null; $env:GOARM = $null; $env:CGO_ENABLED = $null
+    }
+    # The setup page's reader: the same extractor as WebAssembly, read in the owner's browser.
+    $wasmBuilt = Join-Path $vwOut 'vendorwake.wasm'
+    $env:GOOS = 'js'; $env:GOARCH = 'wasm'; $env:CGO_ENABLED = '0'
+    try {
+        Push-Location (Join-Path $Techo5 'echod')
+        & $Go build -trimpath -ldflags '-s -w' -o $wasmBuilt ./cmd/vendorwake-wasm
+        if ($LASTEXITCODE -ne 0) { throw 'vendorwake-wasm build failed' }
+        Pop-Location
+    } finally {
+        $env:GOOS = $null; $env:GOARCH = $null; $env:CGO_ENABLED = $null
+    }
+    $wasmBytes = [IO.File]::ReadAllBytes($wasmBuilt)
+    $gzOut = [IO.File]::Create((Join-Path (Join-Path $root 'bin') 'vendorwake.wasm.gz'))
+    try {
+        $gz = New-Object IO.Compression.GZipStream($gzOut, [IO.Compression.CompressionLevel]::Optimal)
+        $gz.Write($wasmBytes, 0, $wasmBytes.Length); $gz.Dispose()
+    } finally { $gzOut.Dispose() }
+    Copy-Item (Join-Path (& $Go env GOROOT) 'lib/wasm/wasm_exec.js') (Join-Path (Join-Path $root 'bin') 'wasm_exec.js') -Force
+    Copy-Item $pryonBuilt $pryonOut -Force
+    Copy-Item $execBuilt $vwExecOut -Force
+}
+
 Write-Host "== root filesystem"
 $rootfs = Join-Path $out "techo5-dot-rootfs-$Version.tar.gz"
-& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --daemon (Join-Path $out 'echod-arm-dot') --release $Version --inputs $Inputs --bluealsa $Bluealsa --out $rootfs
+& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --daemon (Join-Path $out 'echod-arm-dot') --pryon-stream $pryonOut --vendorwake-exec $vwExecOut --release $Version --inputs $Inputs --bluealsa $Bluealsa --out $rootfs
 if ($LASTEXITCODE -ne 0) { throw 'building the root filesystem failed' }
 # The root filesystem records which release it is, and that is what a Dot reports as running once it
 # boots. Home Assistant compares it against what the manifest offers and shows an update whenever the
@@ -192,8 +440,12 @@ $inRootfs = @(& tar -tzf $rootfs) -replace '^\./', ''
 foreach ($b in 'techo5-shairport-sync', 'techo5-nqptp') {
     if ($inRootfs -notcontains "usr/local/bin/$b") { throw "$rootfs has no usr/local/bin/${b}: copy bin/$b-arm from techo5 (tools/linux/build-shairport-sync.sh) into bin/$b" }
 }
+foreach ($h in 'pryon_stream', 'vendorwake-exec') {
+    if ($inRootfs -notcontains "usr/local/lib/techo5/$h") { throw "$rootfs has no usr/local/lib/techo5/${h}" }
+}
+if ($inRootfs -notcontains 'usr/local/sbin/techo5-vendor-wake-adopt') { throw "$rootfs has no usr/local/sbin/techo5-vendor-wake-adopt" }
 $rootfsDonut = Join-Path $out "techo5-donut-rootfs-$Version.tar.gz"
-& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --board donut --daemon (Join-Path $out 'echod-arm-donut') --release $Version --inputs $Inputs --bluealsa $Bluealsa --wpa-supplicant $WpaSupplicant --bt-modules $BtModules --out $rootfsDonut
+& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --board donut --daemon (Join-Path $out 'echod-arm-donut') --pryon-stream $pryonOut --vendorwake-exec $vwExecOut --release $Version --inputs $Inputs --bluealsa $Bluealsa --wpa-supplicant $WpaSupplicant --bt-modules $BtModules --out $rootfsDonut
 if ($LASTEXITCODE -ne 0) { throw 'building the Echo Dot 3 root filesystem failed' }
 $release = (& tar -xzOf $rootfsDonut ./etc/techo5-release) -join ''
 if ($release -notmatch "techo5-donut $([regex]::Escape($Version)) ") { throw "the Echo Dot 3 root filesystem says '$release', not $Version" }
@@ -202,12 +454,75 @@ $inDonut = @(& tar -tzf $rootfsDonut) -replace '^\./', ''
 foreach ($b in 'techo5-shairport-sync', 'techo5-nqptp') {
     if ($inDonut -notcontains "usr/local/bin/$b") { throw "$rootfsDonut has no usr/local/bin/${b}: copy bin/$b-arm from techo5 (tools/linux/build-shairport-sync.sh) into bin/$b" }
 }
+foreach ($h in 'pryon_stream', 'vendorwake-exec') {
+    if ($inDonut -notcontains "usr/local/lib/techo5/$h") { throw "$rootfsDonut has no usr/local/lib/techo5/${h}" }
+}
+if ($inDonut -notcontains 'usr/local/sbin/techo5-vendor-wake-adopt') { throw "$rootfsDonut has no usr/local/sbin/techo5-vendor-wake-adopt" }
 Copy-Item -Force $BtModulesSource (Join-Path $out 'techo5-donut-bt-modules-source.tar.xz')
+$rootfsCannoli = Join-Path $out "techo5-cannoli-rootfs-$Version.tar.gz"
+& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --board cannoli --daemon (Join-Path $out 'echod-arm-cannoli') --pryon-stream $pryonOut --vendorwake-exec $vwExecOut --release $Version --inputs $Inputs --bluealsa $Bluealsa --wpa-supplicant $WpaSupplicant --bt-modules $CannoliBtModules --out $rootfsCannoli
+if ($LASTEXITCODE -ne 0) { throw 'building the Echo Dot 5 root filesystem failed' }
+$release = (& tar -xzOf $rootfsCannoli ./etc/techo5-release) -join ''
+if ($release -notmatch "techo5-cannoli $([regex]::Escape($Version)) ") { throw "the Echo Dot 5 root filesystem says '$release', not $Version" }
+$inCannoli = @(& tar -tzf $rootfsCannoli) -replace '^\./', ''
+foreach ($b in 'techo5-shairport-sync', 'techo5-nqptp', 'ubiblock') {
+    if ($inCannoli -notcontains "usr/local/bin/$b") { throw "$rootfsCannoli has no usr/local/bin/${b}" }
+}
+foreach ($h in 'pryon_stream', 'vendorwake-exec') {
+    if ($inCannoli -notcontains "usr/local/lib/techo5/$h") { throw "$rootfsCannoli has no usr/local/lib/techo5/${h}" }
+}
+if ($inCannoli -notcontains 'usr/local/sbin/techo5-vendor-wake-adopt') { throw "$rootfsCannoli has no usr/local/sbin/techo5-vendor-wake-adopt" }
+Copy-Item -Force $CannoliBtModulesSource (Join-Path $out 'techo5-cannoli-bt-modules-source.tar.xz')
+$rootfsBrownie = Join-Path $out "techo5-brownie-rootfs-$Version.tar.gz"
+& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --board brownie --bt-modules (Join-Path $out 'no-bt-modules-for-brownie') --daemon (Join-Path $out 'echod-arm-brownie') --pryon-stream $pryonOut --vendorwake-exec $vwExecOut --release $Version --inputs $Inputs --bluealsa $Bluealsa --wpa-supplicant $WpaSupplicant --out $rootfsBrownie
+if ($LASTEXITCODE -ne 0) { throw 'building the Echo Dot 4 root filesystem failed' }
+$release = (& tar -xzOf $rootfsBrownie ./etc/techo5-release) -join ''
+if ($release -notmatch "techo5-brownie $([regex]::Escape($Version)) ") { throw "the Echo Dot 4 root filesystem says '$release', not $Version" }
+$inBrownie = @(& tar -tzf $rootfsBrownie) -replace '^\./', ''
+# No Bluetooth stack is built for its 4.9 kernel yet (and none has its source published), so none may ship.
+$btInBrownie = @($inBrownie | Where-Object { $_ -match '(^|/)(bluetooth|hci_vhci|rfcomm|cmac|btmtk[^/]*|ecdh_generic|ecc)\.ko$' -or $_ -match '^usr/lib/techo5/modules/load-order$' })
+if ($btInBrownie.Count) { throw "$rootfsBrownie carries Bluetooth modules ($($btInBrownie -join ', ')), but the Echo Dot 4 ships none yet" }
+# Brownie carries mtd-utils-ubi (packages-brownie.txt) for ubiblock and ubiupdatevol, not cmd/ubiblock.
+foreach ($b in 'techo5-shairport-sync', 'techo5-nqptp') {
+    if ($inBrownie -notcontains "usr/local/bin/$b") { throw "$rootfsBrownie has no usr/local/bin/${b}" }
+}
+foreach ($h in 'pryon_stream', 'vendorwake-exec') {
+    if ($inBrownie -notcontains "usr/local/lib/techo5/$h") { throw "$rootfsBrownie has no usr/local/lib/techo5/${h}" }
+}
+if ($inBrownie -notcontains 'usr/local/sbin/techo5-vendor-wake-adopt') { throw "$rootfsBrownie has no usr/local/sbin/techo5-vendor-wake-adopt" }
+$rootfsChurro = Join-Path $out "techo5-churro-rootfs-$Version.tar.gz"
+& $py (Join-Path (Join-Path (Join-Path $root 'tools') 'linux') 'build-dot-rootfs.py') --board churro --daemon (Join-Path $out 'echod-arm64-churro') --release $Version --inputs $InputsChurro --out $rootfsChurro
+if ($LASTEXITCODE -ne 0) { throw 'building the Echo Pop root filesystem failed' }
+$release = (& tar -xzOf $rootfsChurro ./etc/techo5-release) -join ''
+if ($release -notmatch "techo5-churro $([regex]::Escape($Version)) ") { throw "the Echo Pop root filesystem says '$release', not $Version" }
+$inChurro = @(& tar -tzf $rootfsChurro) -replace '^\./', ''
+foreach ($f in 'usr/local/bin/echod', 'bin/busybox.static', 'etc/techo5/boot.sh', 'usr/local/sbin/slotctl', 'lib/firmware/mediatek/mt7663pr2h.bin') {
+    if ($inChurro -notcontains $f) { throw "$rootfsChurro has no $f" }
+}
+# Every driver is in the Pop's own kernel: a module here would be one built for another board's.
+$koInChurro = @($inChurro | Where-Object { $_ -match '\.ko$' })
+if ($koInChurro.Count) { throw "$rootfsChurro carries kernel modules ($($koInChurro -join ', ')), but the Echo Pop's kernel has every driver built in" }
+
+Write-Host "== delta packs: the Echo Dot 4th and 5th gen fetch only the files that changed"
+# Each regular file of the root filesystem compressed alone, and the index naming them (TECHO5 cmd/mkpack).
+# mkmanifest makes the index again from the tarball below and refuses to sign a pair that differs.
+$deltaCannoli = @((Join-Path $out "techo5-cannoli-files-$Version.idx.gz"), (Join-Path $out "techo5-cannoli-files-$Version.pack"))
+$deltaBrownie = @((Join-Path $out "techo5-brownie-files-$Version.idx.gz"), (Join-Path $out "techo5-brownie-files-$Version.pack"))
+Push-Location (Join-Path $Techo5 'echod')
+foreach ($d in @(@('arm-cannoli', $rootfsCannoli), @('arm-brownie', $rootfsBrownie))) {
+    & $Go run ./cmd/mkpack -board $d[0] -version $Version -rootfs $d[1] -out-dir $out
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "mkpack failed for $($d[0])" }
+}
+Pop-Location
 
 Write-Host "== Bluetooth kernel, rescue packages and checksums"
 Copy-Item -Force $Kernel (Join-Path $out 'techo5-dot-kernel-bt.zImage-dtb')
 Copy-Item -Force $KernelRadar (Join-Path $out 'techo5-dot-kernel-bt-radar.zImage-dtb')
 Copy-Item -Force $KernelRadar61 (Join-Path $out 'techo5-dot-kernel-61-radar.zImage-dtb')
+Copy-Item -Force $KernelRadar61Source (Join-Path $out 'techo5-dot-kernel-61-radar-source.tar.xz')
+Copy-Item -Force $ChurroBootFit (Join-Path $out 'boot-churro-techo5.fit')
+Copy-Item -Force $ChurroFlashFit (Join-Path $out 'boot-churro-flash.fit')
+Copy-Item -Force $ChurroKernelSource (Join-Path $out 'linux-6.18.56-techo5-mt8519-source.tar.xz')
 $apks = Get-ChildItem (Join-Path (Join-Path $Inputs 'apks-dot') '*.apk')
 if (-not $apks) { throw "no rescue packages in $(Join-Path $Inputs 'apks-dot')" }
 Push-Location (Join-Path $Inputs 'apks-dot')
@@ -222,6 +537,13 @@ $from = "https://github.com/$repo/releases/download/$tag"
     -release-url "https://github.com/$repo/releases/tag/$tag" -from $from `
     -arm-dot (Join-Path $out 'echod-arm-dot') -rootfs-arm-dot $rootfs `
     -arm-donut (Join-Path $out 'echod-arm-donut') -rootfs-arm-donut $rootfsDonut `
+    -arm-cannoli (Join-Path $out 'echod-arm-cannoli') -rootfs-arm-cannoli $rootfsCannoli `
+    -arm-brownie (Join-Path $out 'echod-arm-brownie') -rootfs-arm-brownie $rootfsBrownie `
+    -delta "arm-cannoli=$($deltaCannoli[0]),$($deltaCannoli[1])" -delta "arm-brownie=$($deltaBrownie[0]),$($deltaBrownie[1])" `
+    -expires $ManifestExpires `
+    -arm64-churro (Join-Path $out 'echod-arm64-churro') -rootfs-arm64-churro $rootfsChurro `
+    -asset (Join-Path $out 'boot-churro-techo5.fit') -asset (Join-Path $out 'boot-churro-flash.fit') `
+    -asset (Join-Path $out 'linux-6.18.56-techo5-mt8519-source.tar.xz') `
     -asset (Join-Path $out 'techo5-dot-kernel-bt.zImage-dtb') -asset (Join-Path $out 'techo5-dot-kernel-bt-radar.zImage-dtb') `
     -asset (Join-Path $out 'techo5-dot-kernel-61-radar.zImage-dtb') `
     -asset (Join-Path $out 'techo5-dot-rescue-apks.tar') `
@@ -230,8 +552,16 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw 'mkmanifest failed' }
 Pop-Location
 Get-Content (Join-Path $out 'manifest.json')
 
-$names = 'echod-arm-dot', "techo5-dot-rootfs-$Version.tar.gz", 'manifest.json', 'manifest.json.sig', 'techo5-dot-kernel-bt.zImage-dtb', 'techo5-dot-kernel-bt-radar.zImage-dtb', 'techo5-dot-kernel-61-radar.zImage-dtb', 'techo5-dot-rescue-apks.tar',
-    'echod-arm-donut', "techo5-donut-rootfs-$Version.tar.gz", 'techo5-donut-bt-modules-source.tar.xz'
+$names = 'echod-arm-dot', "techo5-dot-rootfs-$Version.tar.gz", 'manifest.json', 'manifest.json.sig', 'techo5-dot-kernel-bt.zImage-dtb', 'techo5-dot-kernel-bt-radar.zImage-dtb', 'techo5-dot-kernel-61-radar.zImage-dtb', 'techo5-dot-kernel-61-radar-source.tar.xz', 'techo5-dot-rescue-apks.tar',
+    'echod-arm-donut', "techo5-donut-rootfs-$Version.tar.gz", 'techo5-donut-bt-modules-source.tar.xz',
+    'echod-arm-cannoli', "techo5-cannoli-rootfs-$Version.tar.gz", 'techo5-cannoli-bt-modules-source.tar.xz',
+    'echod-arm-brownie', "techo5-brownie-rootfs-$Version.tar.gz",
+    "techo5-cannoli-files-$Version.idx.gz", "techo5-cannoli-files-$Version.pack", "techo5-brownie-files-$Version.idx.gz", "techo5-brownie-files-$Version.pack",
+    'echod-arm64-churro', "techo5-churro-rootfs-$Version.tar.gz", 'boot-churro-techo5.fit', 'boot-churro-flash.fit', 'linux-6.18.56-techo5-mt8519-source.tar.xz'
+if ($ThirdPartySources) {
+    Copy-Item $ThirdPartySources (Join-Path $out 'techo5-third-party-sources.tar.gz') -Force
+    $names += 'techo5-third-party-sources.tar.gz'
+}
 # SHA256SUMS: for checking a download by hand. The installer checks the kernels and the rescue packages
 # against the signed manifest instead, which names them all: nothing signs this file, so it is no
 # check against whoever served the files it describes.
@@ -243,7 +573,7 @@ if ($DryRun) {
     return
 }
 Write-Host "== release $tag on $repo"
-$Notes += "`n`nThe Bluetooth kernel (techo5-dot-kernel-bt.zImage-dtb, Linux 3.18.19, GPL-2.0) is built by tools/linux/build-kernel.sh from Amazon's GPL source for the Echo Dot 2nd gen (Echo_Dot_src-6.5.7.1) with the configuration and backports in tools/linux. The Echo 2nd gen's (techo5-dot-kernel-bt-radar.zImage-dtb) is built the same way, by build-kernel.sh --board radar, from Amazon's GPL source for the Echo 2nd gen (Echo_v2_src-6.5.7.1). The Echo 2nd gen's Linux 6.1 kernel (techo5-dot-kernel-61-radar.zImage-dtb, GPL-2.0) is LibreEcho's (https://github.com/aslater3/LibreEcho-Linux, commit 56a648f00166012bb1dce18ef9636adb5c8dcafc) with the configuration in tools/linux/kernel-61-radar.fragment, built by tools/linux/build-kernel-61.sh. The Echo Dot 3rd gen's Bluetooth modules (bluetooth.ko, hci_vhci.ko, cmac.ko in techo5-donut-rootfs, Linux 4.4.22, GPL-2.0) are built by tools/linux/build-bt-modules.sh from Amazon's GPL source for the Echo Input (Echo_Input_src-6.5.4.7) with the Bluetooth sources it lacks from mainline 4.4.22; their complete source is techo5-donut-bt-modules-source.tar.xz."
+$Notes += "`n`nThe Bluetooth kernel (techo5-dot-kernel-bt.zImage-dtb, Linux 3.18.19, GPL-2.0) is built by tools/linux/build-kernel.sh from Amazon's GPL source for the Echo Dot 2nd gen (Echo_Dot_src-6.5.7.1) with the configuration and backports in tools/linux. The Echo 2nd gen's (techo5-dot-kernel-bt-radar.zImage-dtb) is built the same way, by build-kernel.sh --board radar, from Amazon's GPL source for the Echo 2nd gen (Echo_v2_src-6.5.7.1). The Echo 2nd gen's Linux 6.1 kernel (techo5-dot-kernel-61-radar.zImage-dtb, GPL-2.0) is LibreEcho's (https://github.com/aslater3/LibreEcho-Linux, commit 56a648f00166012bb1dce18ef9636adb5c8dcafc) with the configuration in tools/linux/kernel-61-radar.fragment, built by tools/linux/build-kernel-61.sh. The Echo Dot 3rd gen's Bluetooth modules (bluetooth.ko, hci_vhci.ko, rfcomm.ko, cmac.ko in techo5-donut-rootfs, Linux 4.4.22, GPL-2.0) are built by tools/linux/build-bt-modules.sh from Amazon's GPL source for the Echo Input (Echo_Input_src-6.5.4.7) with the Bluetooth sources it lacks from mainline 4.4.22; their complete source is techo5-donut-bt-modules-source.tar.xz. The Echo Dot 5th gen's Bluetooth modules (bluetooth.ko, hci_vhci.ko, rfcomm.ko, ecdh_generic.ko, ecc.ko in techo5-cannoli-rootfs, Linux 5.4.86, GPL-2.0) are built by tools/linux/build-cannoli-bt-modules.sh from Amazon's GPL sources for the Echo Dot 5th gen (Echo_Dot_5th_Gen_src-6.5.7.1-20251027 and Echo_Dot_5th_Gen_src-6.5.5.5-20221208); their complete source is techo5-cannoli-bt-modules-source.tar.xz. The Echo Dot 4th gen's root filesystem (techo5-brownie-rootfs) is built by tools/linux/build-dot-rootfs.py --board brownie with no Bluetooth modules yet (each unit keeps its own kernel, Wi-Fi/Bluetooth driver, and firmware). The Echo Pop 1st gen's kernels (boot-churro-techo5.fit and boot-churro-flash.fit, Linux 6.18.56, GPL-2.0) are built by TECHO5's tools/linux/mt8519/kernel/build.sh from mainline Linux 6.18.56 with the patches, device trees and configuration in that folder; their complete source is linux-6.18.56-techo5-mt8519-source.tar.xz.`n`nEcho Dot 4th gen known limits: Bluetooth is not working yet, and the 3.5 mm jack is not wired. With Fire OS kept, Home Assistant updates replace the one slot on userdata in place (no automatic rollback); a Dot 4 installed from this release needs nothing more, one installed before it updates boot_b and stages the new release once with tools/update-boot.py --stage (docs/install-brownie.md). A Dot 4 running TECHO5 only updates A/B with rollback as usual.`n`nEcho Dot 5th gen with Fire OS kept: updates now run in place. A Dot 5 on dot-v1.0.103 or earlier takes one step from a computer first, tools/update-boot.py --stage with this release's techo5-cannoli-rootfs (docs/install-cannoli.md, Updates with Fire OS kept); after that Home Assistant updates it in place. Its speaker plays Fire OS's own tuning, which the root filesystem adopts from the unit at its first start."
 $ghArgs = @('release', 'create', $tag) + $assets + @('--repo', $repo, '--title', "TECHO5 Dot $Version", '--notes', $Notes)
 # A version with a suffix (-rc.1, -beta) is a prerelease whether or not -Prerelease was given: GitHub
 # otherwise makes it /releases/latest, which is what the installers and every unit's updater follow.
@@ -275,4 +605,19 @@ if (-not $devVersion -or (Test-VersionNewer $Version $devVersion)) {
 } else {
     Write-Host "dev channel left on $devVersion, which is newer than $Version"
 }
+# What a unit will build from: the published index and pack, downloaded again and rebuilt against the
+# tarball built here (mkpack -verify), so a file changed on the way up is found now and not on a unit.
+# A directory of its own each time: a download that stops part way must not leave older files to check.
+$check = Join-Path $out "published-delta-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+if (Test-Path $check) { Remove-Item -Recurse -Force $check }
+New-Item -ItemType Directory $check | Out-Null
+& gh release download $tag --repo $repo --dir $check -p "techo5-*-files-$Version.*"
+if ($LASTEXITCODE -ne 0) { throw "published, but the delta packs could not be downloaded again to check them" }
+Push-Location (Join-Path $Techo5 'echod')
+foreach ($d in @(@('arm-cannoli', 'cannoli', $rootfsCannoli), @('arm-brownie', 'brownie', $rootfsBrownie))) {
+    & $Go run ./cmd/mkpack -verify -board $d[0] -version $Version -rootfs $d[2] `
+        -index (Join-Path $check "techo5-$($d[1])-files-$Version.idx.gz") -pack (Join-Path $check "techo5-$($d[1])-files-$Version.pack")
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "published, but the $($d[0]) delta pack does not rebuild the tarball: delete its two files from the release so units fetch the tarball" }
+}
+Pop-Location
 Write-Host "published: https://github.com/$repo/releases/tag/$tag"

@@ -15,6 +15,7 @@ this is unpacked by an unprivileged-looking untar on the device rather than rest
 """
 
 import argparse
+import fnmatch
 import io
 import os
 import sys
@@ -60,6 +61,15 @@ class Root:
         self.parents(name)
         self.entries.pop(name, None)
         self.entries[name] = (self._info(name, mode, size=len(data)), data)
+        self.seen.add(name)
+
+    def hardlink(self, name, target):
+        """name as a second name for the file target (a hard link in the tar). finish() writes every hard
+        link after every file, so the file is on disk when busybox tar or Python's tarfile link to it."""
+        name, target = name.strip("/"), target.strip("/")
+        self.parents(name)
+        self.entries.pop(name, None)
+        self.entries[name] = (self._info(name, 0o755, tarfile.LNKTYPE, link=target), None)
         self.seen.add(name)
 
     def symlink(self, name, target):
@@ -110,12 +120,57 @@ class Root:
     def finish(self, path):
         import gzip
 
+        # A hard link names a file written before it, and a file of its own (never another link, nor
+        # a symlink, whose target busybox tar would create last).
+        for info, _ in self.entries.values():
+            if info.type == tarfile.LNKTYPE:
+                target = self.entries.get(info.linkname)
+                if target is None or target[0].type != tarfile.REGTYPE:
+                    sys.exit(f"hard link {info.name} -> {info.linkname}: no such file in the image")
+                # Its mode and owner are the file's; tar reports them as the link's.
+                info.mode = target[0].mode
+        order = sorted(self.entries.values(), key=lambda e: e[0].type == tarfile.LNKTYPE)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tf:
-            for info, data in self.entries.values():
+            for info, data in order:
                 tf.addfile(info, io.BytesIO(data) if data is not None else None)
         with gzip.open(path, "wb", compresslevel=6) as out:
             out.write(buf.getvalue())
+
+
+def apk_name(filename):
+    """The package an Alpine package file is: its name, without the version and release
+    (bluez-alsa-4.3.1-r0.apk is bluez-alsa), or None for a file not named so."""
+    if not filename.endswith(".apk"):
+        return None
+    parts = filename[: -len(".apk")].rsplit("-", 2)
+    if len(parts) != 3 or not parts[2].startswith("r") or not parts[1][:1].isdigit():
+        return None
+    return parts[0]
+
+
+def apk_files(dirs):
+    """The package files to unpack, in order, from each directory in turn. Stops the build when a
+    directory is missing, a file is not named as a package, or one package is there twice (two versions
+    in one folder, or one in two): both would be unpacked, the later over the earlier, and the image would
+    hold a mix of the two that no list names."""
+    seen, out = {}, []
+    for d in dirs:
+        if not os.path.isdir(d):
+            sys.exit(f"no package directory at {d} (fetch-inputs.py fills it)")
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".apk"):
+                continue
+            name = apk_name(f)
+            if name is None:
+                sys.exit(f"{os.path.join(d, f)} is not named as an Alpine package (name-version-rN.apk)")
+            path = os.path.join(d, f)
+            if name in seen:
+                sys.exit(f"the package {name} is there twice: {seen[name]} and {path}; keep only the one its list "
+                         "names (fetch-inputs.py in TECHO5)")
+            seen[name] = path
+            out.append(path)
+    return out
 
 
 def main():
@@ -125,9 +180,14 @@ def main():
                     help="directory of .apk packages to unpack (repeatable)")
     ap.add_argument("--add", action="append", default=[], metavar="SRC=DEST", help="an executable")
     ap.add_argument("--data", action="append", default=[], metavar="SRC=DEST", help="a data file (0644)")
+    ap.add_argument("--link", action="append", default=[], metavar="DEST=FILE",
+                    help="DEST as a hard link to FILE, a file in the image (repeatable)")
     ap.add_argument("--overlay", help="directory copied in as it stands")
     ap.add_argument("--drop", action="append", default=[], metavar="PATH",
                     help="a file a package brings that the image leaves out (repeatable)")
+    ap.add_argument("--drop-unused", action="append", default=[], metavar="PATTERN",
+                    help="leave out every file or symlink whose path matches PATTERN (fnmatch), when there is "
+                         "one: what a board's packages bring that nothing on it uses (repeatable)")
     ap.add_argument("--release", default="", help="what to write in /etc/techo5-release")
     ap.add_argument("-o", "--output", required=True)
     a = ap.parse_args()
@@ -135,12 +195,9 @@ def main():
     r = Root()
     r.add_tar(a.rootfs, skip_dotfiles=True)
 
-    for d in a.apkdir:
-        if not os.path.isdir(d):
-            sys.exit(f"no package directory at {d} (fetch-inputs.py fills it)")
-        for f in sorted(os.listdir(d)):
-            if f.endswith(".apk"):
-                r.add_tar(os.path.join(d, f), skip_dotfiles=True)
+    apks = apk_files(a.apkdir)
+    for path in apks:
+        r.add_tar(path, skip_dotfiles=True)
 
     for spec, mode in [(s, 0o755) for s in a.add] + [(s, 0o644) for s in a.data]:
         src, _, dest = spec.partition("=")
@@ -159,6 +216,19 @@ def main():
     for path in a.drop:
         if r.entries.pop(path.strip("/"), None) is None:
             sys.exit(f"--drop {path}: no such file in the image")
+    dropped = 0
+    for pattern in a.drop_unused:
+        for name in [n for n, (info, _) in r.entries.items() if not info.isdir() and fnmatch.fnmatchcase(n, pattern.strip("/"))]:
+            dropped += r.entries[name][0].size
+            del r.entries[name]
+    if a.drop_unused:
+        print(f"left out as unused: {dropped} bytes")
+
+    for spec in a.link:
+        dest, _, target = spec.partition("=")
+        if not target:
+            sys.exit(f"--link wants DEST=FILE, got {spec!r}")
+        r.hardlink(dest, target)
 
     # Directories the boot script expects to exist, since it mounts into them.
     for d in ("proc", "sys", "dev", "dev/pts", "run", "tmp", "data", "android", "store", "mnt"):
